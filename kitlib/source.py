@@ -164,21 +164,18 @@ def sync_tree(new, dst):
     return written
 
 
-def status():
+def state():
+    """What ./kit source status prints, as data (the web page reads it too)."""
     sub = strata_dir()
     commit = pin()
     rel = release_name()
-    say("release name:   %s" % rel)
-    say("upstream pin:   %s (%s)" % (git(sub, "describe", "--tags", "--always", commit), commit[:12]))
+    st = {"release": rel, "pin": commit, "describe": git(sub, "describe", "--tags", "--always", commit), "recorded": "",
+          "patches": [f for f, _k in series(())], "optional": [], "applied": None}
     recorded = run(["git", "-C", ROOT, "ls-tree", "HEAD", cfg()["strata"]["path"]], check=False, capture=True)
     if recorded and recorded.split()[2] != commit:
-        say("                the kit's last commit records %s: commit the kit to keep this pin" % recorded.split()[2][:12])
-    for f, k in series(()):
-        say("patch:          %s" % f)
-    opt = [l.split()[0] for l in open(os.path.join(ROOT, "patches", "series"))
-           if l.split("#", 1)[0].strip().endswith(" optional")]
-    for f in opt:
-        say("optional patch: %s   (./kit source apply --with %s)" % (f, os.path.splitext(os.path.basename(f))[0]))
+        st["recorded"] = recorded.split()[2]
+    st["optional"] = [l.split()[0] for l in open(os.path.join(ROOT, "patches", "series"))
+                      if l.split("#", 1)[0].strip().endswith(" optional")]
     exp = os.path.join(export_dir(rel), "A16-SOURCE.json")
     if os.path.exists(exp):
         import json
@@ -186,11 +183,27 @@ def status():
         same = info["upstream"]["commit"] == commit and \
             [p["sha256"] for p in info["patches"] if p["kind"] == "a16"] == \
             [sha256_file(os.path.join(ROOT, "patches", f)) for f, _ in series(())]
-        say("applied tree:   %s  %s" % (info["tree"][:12], "(current)" if same else "(OLD: the pin or a patch changed since; run ./kit source apply)"))
-        extra = [os.path.basename(p["file"]) for p in info["patches"] if p["kind"] == "optional"]
-        if extra:
+        st["applied"] = {"tree": info["tree"], "current": same,
+                         "extra": [os.path.basename(p["file"]) for p in info["patches"] if p["kind"] == "optional"]}
+    return st
+
+
+def status():
+    st = state()
+    say("release name:   %s" % st["release"])
+    say("upstream pin:   %s (%s)" % (st["describe"], st["pin"][:12]))
+    if st["recorded"]:
+        say("                the kit's last commit records %s: commit the kit to keep this pin" % st["recorded"][:12])
+    for f in st["patches"]:
+        say("patch:          %s" % f)
+    for f in st["optional"]:
+        say("optional patch: %s   (./kit source apply --with %s)" % (f, os.path.splitext(os.path.basename(f))[0]))
+    ap = st["applied"]
+    if ap:
+        say("applied tree:   %s  %s" % (ap["tree"][:12], "(current)" if ap["current"] else "(OLD: the pin or a patch changed since; run ./kit source apply)"))
+        if ap["extra"]:
             say("                it holds optional patch(es): %s. A build from it is not the plain release: "
-                "raise \"build\" in kit.json for it, or run ./kit source apply to take them out." % ", ".join(extra))
+                "raise \"build\" in kit.json for it, or run ./kit source apply to take them out." % ", ".join(ap["extra"]))
     else:
         say("applied tree:   none yet (./kit source apply)")
 

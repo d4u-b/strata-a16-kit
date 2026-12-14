@@ -20,6 +20,7 @@ HELP = """strata-a16-kit
   ./kit bundle [--images] [--release]  everything to carry to the other machine, as files (4 GB, once)
   ./kit sync make|apply|status|forget  after that: one small file with only what the other machine lacks
   ./kit round ...                   a measurement round with the harness
+  ./kit ui [--background|--stop]    the same commands as a web page (docs/UI.md)
 
   -v before the command prints every command the kit runs.  Details: README.md, docs/
 """
@@ -60,6 +61,9 @@ def main(argv):
         if cmd == "sync":
             from . import sync
             return sync.main(rest)
+        if cmd == "ui":
+            from . import ui
+            return ui.main(rest)
         if cmd == "round":
             from . import rounds
             return rounds.main(rest)

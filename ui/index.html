@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>strata-a16-kit</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">strata-a16-kit</div>
+  <div class="where" id="where"></div>
+  <button class="taskchip" id="taskchip" hidden></button>
+</header>
+<div class="shell">
+  <nav class="nav" id="nav" aria-label="Sections"></nav>
+  <main class="main">
+    <div class="banner" id="banner" hidden role="alert"></div>
+    <div id="view" class="view"></div>
+  </main>
+</div>
+<section class="console" id="console" hidden aria-label="Task output">
+  <div class="console-head">
+    <span class="pill" id="c-pill"></span>
+    <strong id="c-title"></strong>
+    <code id="c-cmd"></code>
+    <span class="grow"></span>
+    <button id="c-stop" class="btn danger small" hidden>Stop this task</button>
+    <button id="c-close" class="btn small" aria-label="Close the output">Close</button>
+  </div>
+  <pre id="c-out" tabindex="0"></pre>
+</section>
+<dialog id="ask">
+  <form method="dialog">
+    <h2 id="ask-title"></h2>
+    <p id="ask-text"></p>
+    <div class="row end">
+      <button value="no" class="btn">Cancel</button>
+      <button value="yes" class="btn primary" id="ask-yes">Yes</button>
+    </div>
+  </form>
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>
