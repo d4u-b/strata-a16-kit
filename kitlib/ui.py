@@ -35,7 +35,7 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js",
           "/app.css": ("app.css", "text/css; charset=utf-8")}
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
 REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,80}$")
-CARDS = re.compile(r"^[0-9][0-9,+]{0,40}$")
+CARDS = re.compile(r"^(auto|[0-9][0-9,+]{0,40})$")
 TARNAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.tar(\.json)?$")
 TEXT_EXT = (".md", ".txt", ".json", ".log", ".csv", ".tsv")
 
@@ -112,14 +112,20 @@ def release_state():
 
 def recipe_state():
     from . import models
+
+    def size(r, variant=None, layout=None):
+        if layout:
+            return models.size_of(models.router_config(r, layout, "x", None)[0])
+        return models.size_of(models.apply_variant(json.loads(json.dumps(r["config"])), r["variants"][variant]))
     rows = []
     for n in models.names():
         r = models.load(n)
         rows.append({"name": n, "about": r.get("about", ""), "geometry": r["geometry"], "note": r.get("config_note", ""),
                      "default_variant": r.get("default_variant", ""), "port": r["config"].get("port"),
-                     "variants": [{"name": k, "cards": v.get("cards"), "about": v.get("about", "")}
+                     "request_memory": r.get("request_memory"),
+                     "variants": [{"name": k, "cards": v.get("cards"), "about": v.get("about", ""), "size": size(r, variant=k)}
                                   for k, v in (r.get("variants") or {}).items()],
-                     "layouts": [{"name": k, "engines": v.get("replicas", []), "about": v.get("about", "")}
+                     "layouts": [{"name": k, "engines": v.get("replicas", []), "about": v.get("about", ""), "size": size(r, layout=k)}
                                  for k, v in (r.get("layouts") or {}).items()],
                      "sources": [{"id": s["id"], "file": s.get("file") or os.path.basename(s.get("path", "")), "bytes": s.get("bytes", 0)}
                                  for s in r["sources"]],
@@ -172,22 +178,22 @@ def state():
 def instance_state():
     from . import models, serve
     out = run([podman(), "ps", "-a", "--filter", "label=" + serve.LABEL, "--format",
-               "{{index .Labels \"%s\"}}|{{.Status}}|{{index .Labels \"strata-a16.release\"}}" % serve.LABEL], check=False, capture=True)
+               "{{index .Labels \"%s\"}}|{{.Status}}|{{index .Labels \"strata-a16.release\"}}|{{index .Labels \"%s\"}}" % (
+                   serve.LABEL, serve.CARDS)], check=False, capture=True)
     cont = {}
     for line in (out or "").splitlines():
-        f = (line.split("|") + ["", ""])[:3]
-        cont[f[0]] = {"status": f[1], "release": f[2]}
+        f = (line.split("|") + ["", "", ""])[:4]
+        cont[f[0]] = {"status": f[1], "release": f[2], "cards": f[3]}
     rows = []
     for name in models.instances():
         p = models.config_path(name)
         c = read_json(p, {}) or {}
         kit = read_json(p[:-5] + ".kit.json", {}) or {}
-        args = c.get("args") or []
-        ctx = args[args.index("--max-context") + 1] if "--max-context" in args and args.index("--max-context") + 1 < len(args) else ""
-        row = {"name": name, "port": c.get("port"), "parallel": c.get("parallel"), "context": ctx,
+        ctx, parallel = models.size_of(c)
+        row = {"name": name, "port": c.get("port"), "parallel": parallel, "context": ctx,
                "engines": len(c.get("replicas") or []) or 1, "recipe": kit.get("recipe", ""), "variant": kit.get("variant", ""),
-               "layout": kit.get("layout", ""), "release": kit.get("release", ""), "cards": kit.get("host_gpus", []),
-               "state": "none", "status": "", "runs": ""}
+               "layout": kit.get("layout", ""), "release": kit.get("release", ""), "cards": models.asked_cards(c, kit),
+               "sizes": [len(e) for e in models.engine_cards(c)], "on": "", "state": "none", "status": "", "runs": ""}
         k = cont.get(name)
         if k:
             up = k["status"].lower().startswith("up")
@@ -195,11 +201,21 @@ def instance_state():
             if up:
                 answers, loaded, _ = serve.health(int(c.get("port") or 0), 1) if c.get("port") else (False, False, "")
                 row["state"] = "loaded" if loaded else "loading" if answers else "starting"
+                row["on"] = k["cards"]
         rows.append(row)
     return rows
 
 
 def card_state():
+    """Each card: its memory, and what runs on it (also while that holds no memory yet)."""
+    from . import serve
+    rows, (held, _own) = smi_state(), serve.taken()
+    for c in rows:
+        c["by"] = held.get(c["index"], "")
+    return rows
+
+
+def smi_state():
     smi = shutil.which("nvidia-smi") or site("KIT_NVIDIA_SMI", "/usr/bin/nvidia-smi")
     if not os.path.exists(smi):
         return []
@@ -274,6 +290,12 @@ def one_of(p, key, choices, need=True):
 
 def flags(p, *pairs):
     return [f for key, f in pairs if p.get(key)]
+
+
+def sizes(p):
+    """The context of a request and the requests at once, for a new config and for a start."""
+    ctx, par = number(p, "context", 8192, 1048576), number(p, "parallel", 1, 64)
+    return (["--context", str(ctx)] if ctx else []) + (["--parallel", str(par)] if par else [])
 
 
 def a_file(p):
@@ -367,6 +389,7 @@ def action(name, p):
         port = number(p, "port", 1024, 65535)
         if port:
             argv += ["--port", str(port)]
+        argv += sizes(p)
         return "Write the config %s" % (inst or n), argv + flags(p, ("force", "--force")), "model"
     if name == "serve.delete":
         inst = word(p, "instance")
@@ -381,9 +404,10 @@ def action(name, p):
         if name == "serve.logs":
             return "Logs of %s" % inst, ["serve", "logs", inst, "-n", str(number(p, "n", 1, 5000) or 200)], None
         restart = one_of(p, "restart", ("no", "on-failure:3", "unless-stopped"), need=False)
+        cards = word(p, "gpus", CARDS, need=False)
         return "Start %s" % inst, ["serve", "start", inst] + (["--release", rel] if rel else []) + \
             flags(p, ("mock", "--mock"), ("replace", "--replace"), ("no_wait", "--no-wait"), ("force", "--force")) + \
-            (["--restart", restart] if restart else []), "serve:" + inst
+            (["--restart", restart] if restart else []) + (["--gpus", cards] if cards else []) + sizes(p), "serve:" + inst
     if name == "serve.status":
         return "What runs", ["serve", "status"], None
     if name == "sync.status":

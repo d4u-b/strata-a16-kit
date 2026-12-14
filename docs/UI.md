@@ -61,6 +61,10 @@ The way back is the same: Make the answer file on the server's page, download it
 - **One thing at a time, where it matters.** Two builds, two rounds, two syncs or two starts of the same instance
   do not run together: the page says which task is in the way. Looking (plan, logs, check, status) always works.
 - **Stop always works.** An instance can be stopped while its start still waits for the model.
+- **Cards.** "Automatic" takes free cards at each start; or choose them by number. The list says which cards are free and
+  which instance has the others. The Overview shows the same beside each card's memory.
+- **Context and requests at once** can be set for a new config and for one that exists. The page says how much card
+  memory the conversations then take. A change counts from the next start: stop the instance, choose, start.
 - **Deleting an instance** removes its config, its logs, its measured profiles, and the chat settings and pictures
   Strata's server kept beside the config. Then the name is free for a new config. An instance that runs is not
   deleted: stop it first. The model, its prepared files, the releases and the results of rounds stay. In a terminal:

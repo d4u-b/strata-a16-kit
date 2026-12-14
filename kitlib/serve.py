@@ -7,6 +7,8 @@ The cards come in as device files and the driver's two libraries as bind mounts:
 Inside the container the cards count from 0 again, in the order of host_gpus.
 """
 import argparse
+import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -14,11 +16,14 @@ import re
 import shutil
 import time
 
-from .core import Stop, data_dir, models_dir, need_image, podman, read_json, release_name, run, say, site, task_label
+from .core import Stop, data_dir, models_dir, need_image, podman, read_json, release_name, run, say, site, task_label, write_json
 from . import build
-from .models import config_path, instances
+from .models import config_path, engine_cards, instances, set_cards, set_size
 
 LABEL = "strata-a16.instance"
+CARDS = "strata-a16.cards"          # the host cards a container of the kit runs on, or "none"
+ROUND = "strata-a16.round"
+BUSY_MIB = 1024                     # a card that holds more than this is in use
 LIB_DIRS = ("/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib")
 IN_IMAGE_LIB = ("/usr/lib64", "/usr/lib/x86_64-linux-gnu")
 
@@ -78,6 +83,79 @@ def cards_in_use(host_gpus):
     return rows
 
 
+def cards_here():
+    """The numbers of this machine's cards."""
+    return sorted(int(p[len("/dev/nvidia"):]) for p in glob.glob("/dev/nvidia[0-9]*") if p[len("/dev/nvidia"):].isdigit())
+
+
+def claims():
+    """{card: the instance or round that runs on it}, from the labels of the kit's running containers.  A server that
+    still loads its model holds no memory yet, so nvidia-smi alone cannot say which cards are free."""
+    out = run([podman(), "ps", "--format", "{{index .Labels \"%s\"}}|{{index .Labels \"%s\"}}|{{index .Labels \"%s\"}}" % (LABEL, CARDS, ROUND)],
+              check=False, capture=True)
+    got = {}
+    for line in (out or "").splitlines():
+        inst, cards, rnd = (line.split("|") + ["", ""])[:3]
+        if inst and not cards:                                  # started by a kit from before this label
+            cfg, kit = read_json(config_path(inst), {}), read_json(config_path(inst)[:-5] + ".kit.json", {})
+            cards = ",".join(str(g) for g in kit.get("host_gpus") or []) if cfg and kit.get("host_gpus") != "auto" else ""
+        for c in cards.split(","):
+            if c.strip().isdigit():
+                got[int(c)] = inst or "round " + rnd
+    return got
+
+
+def taken(name=None):
+    """({card: what holds it}, the cards that instance `name` runs on itself)."""
+    by = claims()
+    own = set(c for c, who in by.items() if who == name)
+    held = dict((c, who) for c, who in by.items() if who != name)
+    for i, used, _total in cards_in_use(list(range(64))):
+        if used > BUSY_MIB and i not in held and i not in own:
+            held[i] = "another program, %d MiB" % used
+    return held, own
+
+
+def choose_cards(name, cfg, kit, force=False, replace=True):
+    """The host's cards for this start, in order.  auto: free ones, the instance's own first when it is replaced.
+    replace: the cards that the instance itself holds now count as free."""
+    n, want = sum(len(e) for e in engine_cards(cfg)), kit.get("host_gpus")
+    held, own = taken(name)
+    if not replace:
+        held.update((c, name) for c in own)
+        own = set()
+    here = cards_here()
+    free = [c for c in here if c not in held]
+    state = "; ".join("card %d: %s" % (c, held.get(c, "free")) for c in here)
+    if want == "auto":
+        if len(here) < n:
+            raise Stop("%s needs %d card(s), this machine has %d" % (name, n, len(here)))
+        if len(free) < n and not force:
+            raise Stop("%s needs %d free card(s), %d free now (%s). Stop what runs there first, or use a variant for fewer cards."
+                       % (name, n, len(free), state))
+        order = sorted(free, key=lambda c: (c not in own, c)) + sorted(c for c in here if c in held)
+        return sorted(order[:n])
+    host = [int(g) for g in want or range(n)]
+    if len(host) != n:
+        raise Stop("the config's gpu list has %d card(s), host_gpus in %s.kit.json has %d. Give it its cards again: "
+                   "./kit serve start %s --gpus auto" % (n, name, len(host), name))
+    if [c for c in host if c in held] and not force:
+        raise Stop("%s is set to card(s) %s, and not all of them are free (%s).\n  %s" % (
+            name, ",".join(str(c) for c in host), state,
+            "Let the kit take free cards:  ./kit serve start %s --gpus auto      (on the page: Cards, Automatic)" % name if len(free) >= n else
+            "It needs %d card(s), %d free now: stop what runs there first, or use a variant for fewer cards." % (n, len(free))))
+    return host
+
+
+@contextlib.contextmanager
+def one_at_a_time():
+    """Two starts at the same moment must not choose the same cards."""
+    os.makedirs(data_dir(), exist_ok=True)
+    with open(data_dir(".cards.lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 def instance(name):
     cfg_path = config_path(name)
     cfg = read_json(cfg_path)
@@ -112,8 +190,11 @@ def health(port, timeout=3):
         return False, False, str(e)
 
 
-def start(name, rel=None, mock=False, replace=False, wait=True, force=False, restart=None):
+def start(name, rel=None, mock=False, replace=False, wait=True, force=False, restart=None, gpus=None, context=None, parallel=None):
     cfg, kit = instance(name)
+    if gpus:
+        set_cards(cfg, kit, gpus)
+    set_size(cfg, context, parallel)
     rel = rel or kit.get("release") or release_name()
     geometry = kit.get("geometry")
     rdir = build.need_release(rel, None if mock else geometry)
@@ -122,45 +203,78 @@ def start(name, rel=None, mock=False, replace=False, wait=True, force=False, res
         if not exe.startswith("/release/") or not os.path.exists(os.path.join(rdir, exe[len("/release/"):])):
             raise Stop("the config's exe is %s, which release %s does not have" % (exe, rel))
     image = need_image("run")
-    have = container(name)
-    if have:
-        if not have["ours"]:
-            raise Stop("a container named %s exists and was not made by the kit. The kit does not touch it." % cname(name))
-        if have["status"] == "running" and not replace:
-            raise Stop("%s is running (release %s). Stop it first, or start with --replace." % (name, have["release"]))
-        run([podman(), "rm", "-f", cname(name)], capture=True)
-    port = int(cfg.get("port") or 8087)
-    if health(port, 1)[0]:
-        raise Stop("something already answers on port %d. Give this instance another port in its config." % port)
-    host_gpus = [int(g) for g in kit.get("host_gpus", [0, 1, 2, 3])]
-    cards = [] if mock else card_args(host_gpus)
-    if cards and len(cfg.get("gpu") or []) != len(host_gpus):
-        raise Stop("the config's gpu list has %d card(s), host_gpus in %s.kit.json has %d. Inside the container the "
-                   "cards count from 0: for cards %s the config wants \"gpu\": %s"
-                   % (len(cfg.get("gpu") or []), name, len(host_gpus), host_gpus, list(range(len(host_gpus)))))
-    if cards and not force:
-        busy = [(i, u) for i, u, t in cards_in_use(host_gpus) if u > 1024]
-        if busy:
-            raise Stop("these cards hold memory already: %s. Another server is on them. Stop that one yourself first "
-                       "(the kit stops only what it started), or pass --force to start beside it."
-                       % ", ".join("card %d: %d MiB" % b for b in busy))
     for d in ("logs", "profiles", "configs"):
         os.makedirs(data_dir(d), exist_ok=True)
     os.makedirs(models_dir(), exist_ok=True)
-    restart = restart or kit.get("restart") or site("KIT_RESTART", "no")
+    port = int(cfg.get("port") or 8087)
+    with one_at_a_time():
+        have = container(name)
+        if have and not have["ours"]:
+            raise Stop("a container named %s exists and was not made by the kit. The kit does not touch it." % cname(name))
+        runs = bool(have) and have["status"] == "running"
+        if runs and not replace:
+            raise Stop("%s is running (release %s). Stop it first, or start with --replace." % (name, have["release"]))
+        if not mock:
+            card_args([])                                      # (a machine without cards: says so)
+        host_gpus = [] if mock or not cards_here() else choose_cards(name, cfg, kit, force)      # before anything is stopped
+        cards = [] if mock else card_args(host_gpus)
+        if have:
+            run([podman(), "rm", "-f", cname(name)], capture=True)
+        if health(port, 1)[0]:
+            raise Stop("something already answers on port %d. Give this instance another port in its config." % port)
+        for _ in range(20 if runs and cards and not force else 0):                # the driver frees the memory a moment later
+            if not [1 for _i, used, _t in cards_in_use(host_gpus) if used > BUSY_MIB]:
+                break
+            time.sleep(1)
+        if gpus or context or parallel:
+            write_json(config_path(name), cfg)
+            write_json(config_path(name)[:-5] + ".kit.json", kit)
+        seen = dict((p, os.path.getsize(p)) for _label, p in engine_logs(name, cfg))
+        launch(name, rel, mock, restart or kit.get("restart") or site("KIT_RESTART", "no"), port, host_gpus, cards, rdir, image)
+    say("  server log: %s\n  engine log: %s" % (data_dir("logs", name + ".server.log"), str(cfg.get("log", "")).replace("/data", data_dir(), 1)))
+    if not wait:
+        return 0
+    rc = ready(name, cfg, port, mock)
+    if rc == 0:
+        fell_short(name, cfg, seen)
+    return rc
+
+
+def engine_logs(name, cfg):
+    """[(label, path)] of the engines' logs that are there.  A router has one for each engine, <log>.r<i>."""
+    log = str(cfg.get("log", "")).replace("/data", data_dir(), 1)
+    root, ext = os.path.splitext(log)
+    each = sorted(glob.glob(glob.escape(root) + ".r[0-9]*" + ext)) if log else []
+    return [("engine", log)] * bool(log and os.path.exists(log)) + [("engine " + p[len(root) + 2:len(p) - len(ext)], p) for p in each]
+
+
+def fell_short(name, cfg, seen):
+    """What the engine could not do as asked.  It serves all the same and says it only in its log: fewer requests at
+    once than asked, or experts that stay on one card."""
+    for label, p in engine_logs(name, cfg):
+        with open(p, errors="replace") as f:
+            f.seek(seen.get(p, 0) if seen.get(p, 0) <= os.path.getsize(p) else 0)
+            for line in f:
+                if re.search(r"WARNING: --(batch|max-context) |STRATA_MOE_SPLIT: .*keep their experts on one card", line):
+                    say("  note, %s: %s" % (label, line.strip()[:400]))
+
+
+def launch(name, rel, mock, restart, port, host_gpus, cards, rdir, image):
     log = "/data/logs/%s.server.log" % name
     inner = "cd /release/terminal && exec python serve/server.py --engine %s --config /data/configs/%s.json --port %d >> %s 2>&1" % (
         "mock" if mock else "strata", name, port, log)
     cmd = [podman(), "run", "-d", "--name", cname(name), "--network", "host", "--security-opt", "label=disable",
            "--restart", restart, "--label", "%s=%s" % (LABEL, name), "--label", "strata-a16.release=%s" % rel,
+           "--label", "%s=%s" % (CARDS, ",".join(str(g) for g in host_gpus) or "none"),
            "-v", "%s:/release:ro" % rdir, "-v", "%s:/models:ro" % models_dir(), "-v", "%s:/data" % data_dir(),
            "-e", "PYTHONDONTWRITEBYTECODE=1"] + cards + [image, "sh", "-c", inner]
     run(cmd, capture=True)
     say("started %s: release %s, port %d, %s, restart %s" % (
-        cname(name), rel, port, "no cards (mock engine)" if mock else "host cards %s" % host_gpus, restart))
-    say("  server log: %s\n  engine log: %s" % (data_dir("logs", name + ".server.log"), str(cfg.get("log", "")).replace("/data", data_dir(), 1)))
-    if not wait:
-        return 0
+        cname(name), rel, port, "no cards (mock engine)" if mock else "host card(s) %s" % ",".join(str(g) for g in host_gpus), restart))
+
+
+def ready(name, cfg, port, mock):
+    """Wait until the server has loaded its model."""
     limit = time.time() + (60 if mock else int(cfg.get("engine_ready_s") or 2400))
     last = 0
     while time.time() < limit:
@@ -218,17 +332,27 @@ def plan(name, rel=None):
     res = json.loads(line[-1][len("KIT-PLAN "):])
     if res.get("error"):
         raise Stop("release %s does not take this config: %s" % (rel, res["error"]))
-    host = [int(g) for g in kit.get("host_gpus", [])]
+    host, note = kit.get("host_gpus", []), ""
+    if host == "auto":
+        host, note = [], "  cards: free ones, chosen when it starts"
+        if cards_here():
+            try:
+                host = choose_cards(name, cfg, kit)
+                note += "; now that would be %s" % ",".join(str(g) for g in host)
+            except Stop as e:
+                note += ". Now it would not start: %s" % e
     say("%s on release %s, port %s: %s" % (name, rel, cfg.get("port"),
         "router, %d engines behind one port" % len(res["engines"]) if res["router"] else "one engine"))
+    if note:
+        say(note)
     for e in res["engines"]:
         a = e["args"]
         val = lambda f: a[a.index(f) + 1] if f in a and a.index(f) + 1 < len(a) else "-"   # noqa: E731
         cards = e["gpus"] if isinstance(e["gpus"], list) else [e["gpus"]]
-        say("  engine %d: card(s) %s in the container = host card(s) %s" % (
-            e["i"], ",".join(str(c) for c in cards), ",".join(str(host[c]) if c < len(host) else "?" for c in cards)))
+        say("  engine %d: card(s) %s in the container%s" % (e["i"], ",".join(str(c) for c in cards), " = host card(s) " + ",".join(
+            str(host[c]) if c < len(host) else "?" for c in cards) if host else ""))
         say("    requests at once %s, context %s, experts cache %s, layers %s" % (
-            val("--batch"), val("--max-context"), val("--expert-cache"), val("--layer-split") if "--layer-split" in a else "one card"))
+            val("--batch") if "--batch" in a else "1", val("--max-context"), val("--expert-cache"), val("--layer-split") if "--layer-split" in a else "one card"))
         say("    switches: %s" % (" ".join("%s=%s" % (k.replace("STRATA_", ""), v) for k, v in sorted(e["env"].items())
                                            if k.startswith("STRATA_")) or "none"))
         say("    measured profile: %s    log: %s" % (val("--expert-profile-save"), e["log"]))
@@ -259,8 +383,9 @@ def status():
         up, loaded, _ = health(port, 2) if port and st.lower().startswith("up") else (False, False, "")
         say("%-34s %-22s release %-16s port %-6s %s" % (n, st, rel, port or "?",
                                                          "model loaded" if loaded else "answers, still loading" if up else "does not answer"))
+    held, _own = taken()
     for i, used, total in cards_in_use(list(range(64))):
-        say("  card %d: %d of %d MiB used" % (i, used, total))
+        say("  card %d: %5d of %d MiB used   %s" % (i, used, total, held.get(i, "free")))
     return 0
 
 
@@ -314,11 +439,7 @@ def delete(name, dry=False):
 
 
 def logs(name, lines=40):
-    engine = str((read_json(config_path(name), {}) or {}).get("log", "")).replace("/data", data_dir(), 1)
-    root, ext = os.path.splitext(engine)                                       # a router: one log per engine, <log>.r<i>
-    each = sorted(glob.glob(glob.escape(root) + ".r[0-9]*" + ext)) if engine else []
-    for label, p in [("server", data_dir("logs", name + ".server.log")), ("engine", engine)] + \
-            [("engine " + p[len(root) + 2:len(p) - len(ext)], p) for p in each]:
+    for label, p in [("server", data_dir("logs", name + ".server.log"))] + engine_logs(name, read_json(config_path(name), {}) or {}):
         if p and os.path.exists(p):
             say("--- %s log: %s" % (label, p))
             with open(p, errors="replace") as f:
@@ -337,6 +458,10 @@ def main(argv):
     s.add_argument("--replace", action="store_true", help="stop the running instance of this name first")
     s.add_argument("--no-wait", action="store_true")
     s.add_argument("--force", action="store_true", help="start even when the cards hold memory already")
+    s.add_argument("--gpus", help="give the instance other cards from now on: auto (free ones, chosen at each start), or the host's "
+                                  "cards, for example 3, 1,2,3 or for a router 3+0,1,2")
+    s.add_argument("--context", help="give the instance another context from now on: tokens for each request, for example 128k")
+    s.add_argument("--parallel", type=int, help="give it another number of requests at once from now on (a router: in each engine)")
     s.add_argument("--restart", help="podman's restart rule: no (default), on-failure:3, unless-stopped")
     for w in ("stop", "logs"):
         p = sub.add_parser(w)
@@ -354,7 +479,7 @@ def main(argv):
     if a.what == "plan":
         return plan(a.instance, a.release)
     if a.what == "start":
-        return start(a.instance, a.release, a.mock, a.replace, not a.no_wait, a.force, a.restart)
+        return start(a.instance, a.release, a.mock, a.replace, not a.no_wait, a.force, a.restart, a.gpus, a.context, a.parallel)
     if a.what == "stop":
         return stop(a.instance)
     if a.what == "delete":

@@ -150,15 +150,52 @@ A recipe can hold several settings of the same model. `./kit model list` shows t
 | `1gpu` | 1 | 3 | 128K | 2000 MiB of experts on the card, the rest read from system memory; no A16 switch | no |
 
 ```sh
-./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --instance q3 --variant 3gpu --gpus 1,2,3 --port 8087
-./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --instance q1 --variant 1gpu --gpus 0     --port 8088
+./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --instance q3 --variant 3gpu --port 8087
+./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --instance q1 --variant 1gpu --port 8088
 ./kit serve start q3
 ./kit serve start q1
 ```
 
-`--gpus` names the host's cards by the number in `/dev/nvidia<N>`. Inside the container they count from 0 in that
-order, so the config always says `"gpu": [0, 1, 2]` for three cards, whichever three they are. The kit writes the
-host's numbers into `<instance>.kit.json` (`host_gpus`) and checks that the two lists have the same length.
+### Which cards
+
+Without `--gpus` an instance takes free cards, chosen each time it starts. So `3gpu` and then `1gpu` start side by
+side: the first on cards 0,1,2, the second on card 3. A card is free when no running instance or round of the kit has
+it and it holds no more than 1 GiB of memory. An instance that still loads its model holds no memory yet, so the kit
+notes the cards on each container and does not rely on `nvidia-smi` alone.
+
+`--gpus 1,2,3` sets the cards by the host's numbers (`/dev/nvidia<N>`). Such an instance starts on those or not at all.
+To change it later, at a start:
+
+```sh
+./kit serve start q1 --gpus auto        # free cards from now on
+./kit serve start q1 --gpus 3           # card 3 from now on
+./kit serve status                      # which instance is on which card, and which cards are free
+```
+
+Inside the container the cards count from 0, so the config always says `"gpu": [0, 1, 2]` for three cards, whichever
+three they are. The host's numbers, or `auto`, are in `<instance>.kit.json` (`host_gpus`).
+
+### Context and requests at once
+
+```sh
+./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --variant 1gpu --context 64k --parallel 2
+./kit serve start q1 --context 128k --parallel 1     # from now on, for one that exists
+```
+
+`--context` is for each request, 8k to 1m. `--parallel` is the number of requests at once, 1 to 64; behind a router in
+each engine. Every request slot has its whole context in card memory from the start, so the two multiply. For Qwen4 with
+the recipe's int8 cache, by the figures in Strata's `qwen4_fit.py`, for all cards of an engine together:
+
+| Context | 1 request | 2 | 3 | 4 |
+|---|---|---|---|---|
+| 64K | 0.8 GiB | 1.6 | 2.3 | 3.1 |
+| 128K | 1.5 GiB | 3.0 | 4.5 | 6.0 |
+| 256K | 2.9 GiB | 5.9 | 8.8 | 11.8 |
+| 512K | 5.8 GiB | 11.7 | 17.5 | 23.4 |
+
+More than fits does not stop the engine. It runs fewer requests at once, or keeps experts in system memory, which is
+slower and turns the experts split off. It says so only in its log; `./kit serve start` reads that log and repeats the
+lines. Only 256K with 4 requests on 4 cards was measured. Above 256K nothing was tried on these cards.
 
 Instances on different cards run side by side: each has its own container, port, logs and measured profile. They
 share the prepared files, which are only read. `./kit serve start` refuses cards that already hold memory.
@@ -196,14 +233,14 @@ its own; it writes the config for Strata's.
 ```
 
 Which cards go to which engine: `--gpus` with the groups parted by `+`. `--layout 1+3 --gpus 3+0,1,2` puts the
-one-card engine on host card 3. The default is the cards from 0 up.
+one-card engine on host card 3. The default is free cards, in order: the first card to the first engine.
 
 Things to know:
 
 - **One port has one context limit.** Strata's router reports the smallest context of its engines. In `1+3` the
   one-card engine has 128K, so the layout gives 128K to both, and the 3-card engine uses the memory for experts
   instead. If you need 256K on three cards beside a one-card engine, start them as two instances on two ports
-  (`--variant 3gpu --gpus 1,2,3 --port 8087` and `--variant 1gpu --gpus 0 --port 8088`) and let the client choose.
+  (`--variant 3gpu --port 8087` and `--variant 1gpu --port 8088`) and let the client choose.
 - **Memory.** Every engine keeps its own copy of the experts and of the n-gram table in system memory. Strata can
   share the experts (`"replica_shared_arena": true` in the config); the kit does not set it.
 - **Processors.** Strata gives each engine its own processor cores.

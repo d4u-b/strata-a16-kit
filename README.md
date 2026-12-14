@@ -61,8 +61,8 @@ vi site.env                                # KIT_MODELS and KIT_DATA
 ./kit serve start qwen4
 ```
 
-`./kit serve start` refuses to start on cards that already hold memory. The kit stops only what it started. Stop
-your present server yourself when you want to switch.
+`./kit serve start` takes free cards and refuses to start when there are not enough. The kit stops only what it started.
+Stop your present server yourself when you want to switch.
 
 To try a config with no cards and no model, on either machine: `./kit serve start <instance> --mock`. It runs
 Strata's server from the release with its mock engine.
@@ -96,7 +96,8 @@ from the server to the laptop.
 ./kit image build|save|load <file>|list
 ./kit build [--geometry G] [--jobs N] [--force]
 ./kit release list|show
-./kit model list|check|prepare|lock|config <name>   (config: --variant 4gpu|3gpu|2gpu|1gpu, or --layout 1+3|2+2 for a router)
+./kit model list|check|prepare|lock|config <name>   (config: --variant 4gpu|3gpu|2gpu|1gpu, or --layout 1+3|2+2
+                                  for a router; --gpus auto|1,2,3  --context 128k  --parallel 3)
 ./kit model switches <instance>|--all [--dry-run]   configs that exist already take the recipe's present switches
 ./kit serve plan|start|stop|logs|delete <instance>      ./kit serve status
 ./kit round <instance> [--name N] -- <harness arguments>

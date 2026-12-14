@@ -266,6 +266,11 @@
  "renamed": {
   "3gpu-moe": "3gpu"
  },
+ "request_memory": {
+  "bytes_per_token": 11840,
+  "bytes_fixed": 62914560,
+  "from": "Strata 0.2.30, strata_control/qwen4_fit.py: KV_BYTES_PER_TOKEN int8 + INDEXER_BYTES_PER_TOKEN, GDN_STATE_BYTES. Card memory of one request at its full context, over all cards of its engine."
+ },
  "layouts": {
   "2+2": {
    "replicas": [

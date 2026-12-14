@@ -11,6 +11,7 @@ In a recipe, {models} and {data} are the two folders as the container sees them,
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -350,12 +351,93 @@ def card_groups(gpus, sizes):
             out.append(list(range(n, n + size)))
             n += size
         return out
-    groups = [[int(x) for x in part.split(",") if x.strip() != ""] for part in gpus.split("+")]
+    if not re.match(r"[0-9]+([,+][0-9]+)*\Z", gpus):
+        raise Stop("--gpus takes card numbers, for example %s, or auto: not %r" % (card_text(card_groups(None, sizes)), gpus))
+    groups = [[int(x) for x in part.split(",")] for part in gpus.split("+")]
     flat = [g for grp in groups for g in grp]
     if [len(g) for g in groups] != list(sizes) or len(set(flat)) != len(flat):
-        raise Stop("this layout wants groups of %s card(s), parted by +, each card once: for example --gpus %s"
-                   % (" and ".join(str(x) for x in sizes), "+".join(",".join(str(c) for c in g) for g in card_groups(None, sizes))))
+        raise Stop("this wants %s, each card once: for example --gpus %s, or --gpus auto" % (
+            "%d card(s)" % sizes[0] if len(sizes) == 1 else "groups of %s card(s), parted by +" % " and ".join(str(x) for x in sizes),
+            card_text(card_groups(None, sizes))))
     return groups
+
+
+def card_text(groups):
+    """The groups as --gpus takes them: 0,1,2 for one engine, 3+0,1,2 for a router."""
+    return "+".join(",".join(str(c) for c in g) for g in groups)
+
+
+def context_tokens(text):
+    """A context as a person writes it: 131072, 128k or 1m."""
+    m = re.match(r"([0-9]+)([kKmM]?)\Z", str(text).strip())
+    n = int(m.group(1)) * {"": 1, "k": 1024, "m": 1024 * 1024}[m.group(2).lower()] if m else 0
+    if not 8192 <= n <= 1048576:
+        raise Stop("--context takes 8k to 1m (tokens for each request), for example 128k: not %r" % text)
+    return n
+
+
+def context_text(n):
+    n = int(n or 0)
+    return "%dM" % (n >> 20) if n and n % (1 << 20) == 0 else "%dK" % (n >> 10) if n and n % 1024 == 0 else str(n or "?")
+
+
+def set_size(c, context=None, parallel=None):
+    """Give a config another context for each request, or another number of requests at once (in each engine)."""
+    if context:
+        set_arg(c["args"], "--max-context", str(context_tokens(context)))
+    if parallel is not None:
+        if not 1 <= int(parallel) <= 64:
+            raise Stop("--parallel takes 1 to 64, not %s" % parallel)
+        c["parallel"] = int(parallel)
+
+
+def size_of(c):
+    """(context of a request, requests at once in each engine)"""
+    args = c.get("args") or []
+    i = args.index("--max-context") + 1 if "--max-context" in args else len(args)
+    return int(args[i]) if i < len(args) and str(args[i]).isdigit() else 0, int(c.get("parallel") or 1)
+
+
+def size_note(r, c, first=None):
+    """What the conversations take on the cards of one engine, next to the recipe's own setting."""
+    m = r.get("request_memory")
+    if not m:
+        return ""
+    gib = lambda s: (s[0] * m["bytes_per_token"] + m["bytes_fixed"]) * s[1] / float(1 << 30)      # noqa: E731
+    now, was = size_of(c), size_of(first) if first else size_of(c)
+    text = "the conversations take up to %.1f GiB of card memory in each engine (%d x %s)" % (gib(now), now[1], context_text(now[0]))
+    if gib(now) > gib(was) + 0.05:
+        text += (", %.1f GiB more than the recipe's %d x %s. If that does not fit, the engine runs fewer requests at once or keeps "
+                 "experts in system memory, which is slower; the start says so" % (gib(now) - gib(was), was[1], context_text(was[0])))
+    return text
+
+
+def engine_cards(c):
+    """The cards of each engine of a config, as the container counts them: [[0, 1, 2]], or [[3], [0, 1, 2]] for a router."""
+    reps = c.get("replicas")
+    if isinstance(reps, list) and reps and all(isinstance(e, dict) and isinstance(e.get("gpus"), list) for e in reps):
+        return [list(e["gpus"]) for e in reps]
+    g = c.get("gpu")
+    return [list(g) if isinstance(g, list) else [int(g or 0)]]
+
+
+def asked_cards(c, kit):
+    """What --gpus would say for this instance: "auto", or the host's cards, for example 3+0,1,2."""
+    host, engines = kit.get("host_gpus"), engine_cards(c)
+    if host == "auto":
+        return "auto"
+    host = host or list(range(sum(len(e) for e in engines)))
+    return card_text([[host[i] if i < len(host) else i for i in e] for e in engines])
+
+
+def set_cards(c, kit, gpus):
+    """Give a config and its .kit.json other cards (not written to disk here).  auto: free ones, chosen at each start."""
+    groups = card_groups(None if gpus == "auto" else gpus, [len(e) for e in engine_cards(c)])
+    host = sorted(g for grp in groups for g in grp)
+    kit["host_gpus"] = "auto" if gpus == "auto" else host
+    if len(groups) > 1:
+        for e, grp in zip(c["replicas"], groups):
+            e["gpus"] = [host.index(g) for g in grp]
 
 
 def router_config(r, layout_name, instance, gpus):
@@ -404,9 +486,11 @@ def router_config(r, layout_name, instance, gpus):
     return c, host, groups
 
 
-def config(name, instance=None, force=False, variant=None, gpus=None, port=None, layout=None):
-    """Write the run config of an instance from the recipe.  It is yours to edit afterwards."""
+def config(name, instance=None, force=False, variant=None, gpus=None, port=None, layout=None, context=None, parallel=None):
+    """Write the run config of an instance from the recipe.  It is yours to edit afterwards.  gpus: the host's cards;
+    nothing or auto: the instance takes free cards each time it starts."""
     from .core import release_name
+    gpus = None if gpus in (None, "", "auto") else gpus
     r = load(name)
     variants = r.get("variants") or {}
     layouts = r.get("layouts") or {}
@@ -428,30 +512,34 @@ def config(name, instance=None, force=False, variant=None, gpus=None, port=None,
     if layout:
         c, host_gpus, groups = router_config(r, layout, instance, gpus)
         about = layouts[layout].get("about")
-        what = "layout %s (router): engines on host cards %s" % (layout, " | ".join(",".join(str(g) for g in grp) for grp in groups))
+        what = "layout %s (router): engines on %s" % (layout, "host cards " + " | ".join(",".join(str(g) for g in grp) for grp in groups) if gpus
+                                                      else "%d free cards, chosen when it starts" % len(host_gpus))
     else:
         v = variants.get(variant, {})
         cards = int(v.get("cards") or len(r["config"].get("gpu") or [0]))
-        host_gpus = sorted(int(g) for g in gpus.split(",")) if gpus else list(range(cards))
-        if len(host_gpus) != cards or len(set(host_gpus)) != cards:
-            raise Stop("variant %s is for %d card(s); --gpus %s names %d" % (variant, cards, gpus, len(set(host_gpus))))
+        host_gpus = sorted(card_groups(gpus, [cards])[0])
         c = apply_variant(json.loads(fill(json.dumps(r["config"]), places(r, instance))), v)
         c["gpu"] = list(range(cards))            # inside the container the cards count from 0
         about = v.get("about")
-        what = "%s on host card(s) %s" % (variant or "config", ",".join(str(g) for g in host_gpus))
+        what = "%s on %s" % (variant or "config", "host card(s) " + ",".join(str(g) for g in host_gpus) if gpus
+                             else "%d free card(s), chosen when it starts" % cards)
     if port:
         c["port"] = int(port)
+    first = json.loads(json.dumps(c))
+    set_size(c, context, parallel)
     for d in ("configs", "logs", "profiles"):
         os.makedirs(data_dir(d), exist_ok=True)
     write_json(path, c)
     write_json(path[:-5] + ".kit.json", {"recipe": name, "variant": variant or "", "layout": layout or "", "geometry": r["geometry"],
-                                        "release": release_name(), "host_gpus": host_gpus, "restart": "no"})
-    ctx = c["args"][c["args"].index("--max-context") + 1] if "--max-context" in c["args"] else "?"
+                                        "release": release_name(), "host_gpus": host_gpus if gpus else "auto", "restart": "no"})
     say("wrote %s\n      %s" % (path, path[:-5] + ".kit.json"))
-    say("  %s, %s requests at once%s, context %s, port %s, release %s" % (
-        what, c.get("parallel", "?"), " in each engine" if layout else "", ctx, c.get("port"), release_name()))
+    say("  %s, %s request(s) at once%s, context %s for each, port %s, release %s" % (
+        what, size_of(c)[1], " in each engine" if layout else "", context_text(size_of(c)[0]), c.get("port"), release_name()))
+    note = size_note(r, c, first)
+    if note:
+        say("  " + note[0].upper() + note[1:] + ".")
     if about:
-        say("  " + about)
+        say("  The recipe's %s: %s" % ("layout " + layout if layout else variant, about))
     say("See what would start: ./kit serve plan %s      Start it: ./kit serve start %s" % (instance, instance))
 
 
@@ -528,8 +616,10 @@ def main(argv):
             p.add_argument("--instance", help="the name of the config and of its container")
             p.add_argument("--variant", help="one engine: one of the recipe's variants (./kit model list shows them)")
             p.add_argument("--layout", help="router: several engines behind one port, one of the recipe's layouts")
-            p.add_argument("--gpus", help="the host's cards: 1,2,3 for a variant; for a layout the groups parted by +, "
-                                          "for example 3+0,1,2 (default: 0 and up)")
+            p.add_argument("--gpus", help="auto (default): free cards, chosen each time it starts. Or the host's cards: 1,2,3 "
+                                          "for a variant; for a layout the groups parted by +, for example 3+0,1,2")
+            p.add_argument("--context", help="tokens for each request, 8k to 1m, for example 128k (default: the recipe's)")
+            p.add_argument("--parallel", type=int, help="requests at once; for a layout in each engine (default: the recipe's)")
             p.add_argument("--port", type=int)
             p.add_argument("--force", action="store_true")
     p = sub.add_parser("switches", help="give configs that exist already the recipe's present switches")
@@ -546,7 +636,7 @@ def main(argv):
     elif a.what == "lock":
         lock(a.name)
     elif a.what == "config":
-        config(a.name, a.instance, a.force, a.variant, a.gpus, a.port, a.layout)
+        config(a.name, a.instance, a.force, a.variant, a.gpus, a.port, a.layout, a.context, a.parallel)
     else:
         for n in names():
             r = load(n)

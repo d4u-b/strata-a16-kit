@@ -66,7 +66,7 @@
     const s = Math.max(0, Math.round((b || Date.now() / 1000) - a));
     return s < 90 ? s + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
   }
-  const ctxK = (c) => (c && Number(c) ? Math.round(Number(c) / 1024) + 'K' : '?');
+  const ctxK = (c) => (!Number(c) ? '?' : Number(c) % 1048576 === 0 ? Number(c) / 1048576 + 'M' : Math.round(Number(c) / 1024) + 'K');
 
   function pill(kind, mark, label) {
     return h('span', { class: 'pill ' + kind }, h('span', { class: 'dot' + (mark === 'check' ? ' check' : ''), 'aria-hidden': 'true' }, mark === 'check' ? '' : mark), label);
@@ -228,7 +228,7 @@
         const pct = c.total ? Math.min(100, 100 * c.used / c.total) : 0;
         const bar = h('i');
         bar.style.width = pct.toFixed(1) + '%';
-        grid.append(h('span', null, 'Card ' + c.index, h('span', { class: 'muted' }, '  ' + c.name)),
+        grid.append(h('span', null, 'Card ' + c.index, h('span', { class: 'muted' }, '  ' + c.name + '  ·  ' + (c.by || 'free'))),
           h('div', { class: 'meter', role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': String(c.total), 'aria-valuenow': String(c.used),
             'aria-label': 'Memory in use on card ' + c.index, title: num(c.total - c.used) + ' MiB free' }, bar),
           h('span', { class: 'fig' }, num(c.used) + ' of ' + num(c.total) + ' MiB', c.busy === null ? '' : h('small', null, '  ·  ' + c.busy + '% busy')));
@@ -237,10 +237,83 @@
     });
   }
 
+  // Which cards an engine gets.  sizes: how many cards each engine has, [3] for one engine, [1, 3] for a router.
+  const cardNumbers = (n) => { const have = list(L.cards).map((c) => c.index); return have.length ? have : Array.from({ length: Math.max(4, n) }, (_, i) => i); };
+  const heldBy = (card, me) => { const c = list(L.cards).find((x) => x.index === card); return c && c.by && c.by !== me ? c.by : ''; };
+  function pick(from, n) {                         // every way to take n of these cards
+    if (n === 0) return [[]];
+    return from.flatMap((c, i) => pick(from.slice(i + 1), n - 1).map((rest) => [c, ...rest]));
+  }
+  function cardChoices(sizes) {                    // as ./kit takes them: '1,2,3', for a router '3+0,1,2'
+    const go1 = (from, left, before) => {
+      if (!left.length) return [''];
+      return pick(from, left[0]).filter((g) => !(before && before.length === g.length && g[0] < before[0]))      // two engines of one size: one order is enough
+        .flatMap((g) => go1(from.filter((c) => !g.includes(c)), left.slice(1), g).map((rest) => g.join(',') + (rest ? '+' + rest : '')));
+    };
+    const total = sizes.reduce((a, b) => a + b, 0);
+    return cardNumbers(total).length > 8 ? [] : go1(cardNumbers(total), sizes, null);
+  }
+  const freeCards = (me) => list(L.cards).map((c) => c.index).filter((c) => !heldBy(c, me));
+  function cardLabel(v, sizes, me) {
+    const total = sizes.reduce((a, b) => a + b, 0);
+    if (v === 'auto') {
+      if (!list(L.cards).length) return 'Automatic: free cards when it starts';
+      const free = freeCards(me);
+      return 'Automatic: free cards when it starts (now ' + (free.length >= total ? free.slice(0, total).join(',') : free.length + ' free, needs ' + total) + ')';
+    }
+    const by = new Map();                           // who holds which of them
+    for (const c of v.split(/[+,]/).map(Number).sort((x, y) => x - y)) { const who = heldBy(c, me); if (who) by.set(who, [...(by.get(who) || []), c]); }
+    const busy = Array.from(by, ([who, cards]) => (total === 1 ? '' : cards.join(',') + ' ') + 'in use by ' + who).join('; ');
+    const names = sizes.length > 1 ? v.split('+').map((g, i) => 'engine ' + i + ' on ' + g).join(' | ') : (total === 1 ? 'Card ' : 'Cards ') + v;
+    const mine = me && v.split(/[+,]/).some((c) => (list(L.cards).find((x) => x.index === Number(c)) || {}).by === me);
+    return names + (busy ? '   (' + busy + ')' : mine ? '   (in use by this one)' : list(L.cards).length ? '   (free)' : '');
+  }
+  function fillCards(sel, sizes, value, me) {       // value: what is chosen; it stays in the list whatever the cards do
+    const all = ['auto', ...cardChoices(sizes)];
+    if (value && !all.includes(value)) all.push(value);
+    if (Array.from(sel.options).map((o) => o.value).join() !== all.join()) sel.replaceChildren(...all.map((v) => h('option', { value: v })));
+    for (const o of sel.options) { const t = cardLabel(o.value, sizes, me); if (o.textContent !== t) o.textContent = t; }
+    if (value) sel.value = value;
+  }
+
+  // The context of a request and the requests at once: the usual values, and what is set already.
+  const CONTEXTS = [8, 16, 32, 64, 96, 128, 192, 256, 512, 1024].map((k) => k * 1024);
+  const PARALLEL = [1, 2, 3, 4, 5, 6, 7, 8, 12, 16];
+  function fillSizes(ctxSel, parSel, ctx, par) {
+    const put = (sel, usual, value, text) => {
+      const all = usual.includes(value) || !value ? usual : [...usual, value].sort((a, b) => a - b);
+      if (Array.from(sel.options).map((o) => o.value).join() !== all.join()) sel.replaceChildren(...all.map((v) => h('option', { value: String(v) }, text(v))));
+      if (value) sel.value = String(value);
+    };
+    put(ctxSel, CONTEXTS, Number(ctx), (v) => ctxK(v) + ' tokens');
+    put(parSel, PARALLEL, Number(par), (v) => String(v));
+  }
+  function sizeText(recipe, size, own) {           // own: the recipe's setting for this variant or layout
+    const r = list(S.recipes).find((x) => x.name === recipe);
+    const m = r && r.request_memory;
+    if (!m) return '';
+    const gib = ([ctx, par]) => (ctx * m.bytes_per_token + m.bytes_fixed) * par / 1073741824;
+    const more = own ? gib(size) - gib(own) : 0;
+    return 'Conversations take up to ' + gib(size).toFixed(1) + ' GiB of card memory in each engine (' + size[1] + ' × ' + ctxK(size[0]) + ').' +
+      (more > 0.05 ? ' That is ' + more.toFixed(1) + " GiB more than the recipe's " + own[1] + ' × ' + ctxK(own[0]) +
+        ': if it does not fit, the engine runs fewer requests at once or keeps experts in system memory, which is slower. The start says so.' : '');
+  }
+  function ownSize(recipe, variant, layout) {
+    const r = list(S.recipes).find((x) => x.name === recipe) || {};
+    const v = ((layout ? r.layouts : r.variants) || []).find((x) => x.name === (layout || variant));
+    return v && v.size;
+  }
+
+  function cardsText(i) {
+    const many = (s) => (String(s).split(/[+,]/).length === 1 ? 'card ' : 'cards ') + s;
+    if (i.on && i.on !== 'none') return 'runs on ' + many(i.on);
+    return i.cards === 'auto' ? list(i.sizes).reduce((a, b) => a + b, 0) + ' free card(s), chosen at start' : 'host ' + many(i.cards || '?');
+  }
+
   function instLine(i) {
     const what = i.layout ? 'router ' + i.layout : (i.variant || 'config');
     return [i.recipe || 'no recipe', what, i.engines + (i.engines > 1 ? ' engines' : ' engine'),
-      'host card' + (list(i.cards).length === 1 ? ' ' : 's ') + (list(i.cards).join(',') || '?'), 'port ' + (i.port || '?'),
+      cardsText(i), 'port ' + (i.port || '?'),
       (i.parallel || '?') + ' at once', 'context ' + ctxK(i.context), 'release ' + (i.release || '?')].join('\u00a0\u00a0\u00b7 ');
   }
 
@@ -298,13 +371,43 @@
         st.dataset.inst = n;
         st._runs = runs;
         const start = () => go('serve.start', { instance: n, mock: val('s-mock-' + n), replace: val('s-replace-' + n), force: val('s-force-' + n),
-          no_wait: val('s-nowait-' + n), restart: val('s-restart-' + n), release: val('s-release-' + n) });
+          no_wait: val('s-nowait-' + n), restart: val('s-restart-' + n), release: val('s-release-' + n),
+          gpus: cardSel.value === st._cards ? '' : cardSel.value,         // (what is changed here is written into the config)
+          context: ctxSel.value === String(st._size[0]) ? '' : ctxSel.value, parallel: parSel.value === String(st._size[1]) ? '' : parSel.value });
+        const ctxSel = h('select', { name: 's-ctx-' + n });
+        const parSel = h('select', { name: 's-par-' + n });
+        const sizeLine = h('div', { class: 'note' });
+        st._size = [Number(i.context), Number(i.parallel)];
+        fillSizes(ctxSel, parSel, ...st._size);
+        const showSize = () => {
+          const now = [Number(ctxSel.value), Number(parSel.value)];
+          sizeLine.textContent = now.join() === st._size.join() ? '' : 'From the next start. ' + sizeText(i.recipe, now, ownSize(i.recipe, i.variant, i.layout));
+        };
+        ctxSel.onchange = parSel.onchange = showSize;
+        st._sizes = (x) => {                        // the config changed: follow it, except where a choice waits for its start
+          const now = [Number(x.context), Number(x.parallel)];
+          if (now.join() !== st._size.join()) {
+            fillSizes(ctxSel, parSel, Number(ctxSel.value) === st._size[0] ? now[0] : Number(ctxSel.value), Number(parSel.value) === st._size[1] ? now[1] : Number(parSel.value));
+            st._size = now;
+          }
+          showSize();
+        };
+        const cardSel = h('select', { name: 's-cards-' + n });
+        st._cards = i.cards;
+        st._sel = cardSel;
+        fillCards(cardSel, list(i.sizes), i.cards, n);
+        const line = h('div', { class: 'note' }, instLine(i));
+        st._line = line;
         const del = button('Delete', () => go('serve.delete', { instance: n }, ['Delete ' + n + '?',
           'Its config (with your changes to it), its logs and its measured profile are deleted. This cannot be undone. The model, its prepared files and the results of rounds stay.', 'Delete it']), 'danger');
         st._del = del;
         return h('div', { class: 'inst' },
           h('div', { class: 'row' }, h('span', { class: 'name' }, n), st, runs),
-          h('div', { class: 'note' }, instLine(i)),
+          line,
+          h('div', { class: 'row cards' }, h('label', { class: 'row' }, h('span', { class: 'muted' }, 'Cards'), cardSel),
+            h('label', { class: 'row' }, h('span', { class: 'muted' }, 'Context'), ctxSel),
+            h('label', { class: 'row' }, h('span', { class: 'muted' }, i.engines > 1 ? 'At once, each engine' : 'Requests at once'), parSel)),
+          sizeLine,
           h('div', { class: 'row' }, button('Start', start, 'primary'),
             button('Stop', () => go('serve.stop', { instance: n }, ['Stop ' + n + '?', 'Requests that are running are cut off. The config, the logs and the prepared files stay.', 'Stop it']), 'danger'),
             button('Plan', () => go('serve.plan', { instance: n, release: val('s-release-' + n) })),
@@ -327,6 +430,11 @@
         const i = list(L.instances).find((x) => x.name === st.dataset.inst);
         if (!i) continue;
         st.replaceChildren(instPill(i));
+        const chosen = st._sel.value === st._cards ? i.cards : st._sel.value;       // a choice not started yet stays
+        st._cards = i.cards;
+        fillCards(st._sel, list(i.sizes), chosen, i.name);
+        st._line.textContent = instLine(i);
+        st._sizes(i);
         st._del.disabled = !(i.state === 'none' || i.state === 'stopped');
         st._del.title = st._del.disabled ? 'It runs. Stop it first.' : '';
         st._runs.textContent = i.status ? i.status + (i.runs ? ', release ' + i.runs : '') : '';
@@ -339,7 +447,28 @@
     const about = h('p', { class: 'note full' });
     const recipeSel = h('select', { name: 'nc-recipe' }, recipes.map((r) => h('option', { value: r.name }, r.name)));
     const kindSel = h('select', { name: 'nc-kind' }, h('option', { value: 'variant' }, 'One engine'), h('option', { value: 'layout' }, 'Router: several engines behind one port'));
-    const cardsIn = h('input', { type: 'text', name: 'nc-cards' });
+    const cardsIn = h('select', { name: 'nc-cards' });
+    const fit = h('p', { class: 'note full' });
+    const ncCtx = h('select', { name: 'nc-ctx' });
+    const ncPar = h('select', { name: 'nc-par' });
+    const sizeFit = h('p', { class: 'note full' });
+    const own = () => ownSize(recipeSel.value, which.value, kindSel.value === 'layout' ? which.value : '') || [0, 0];
+    const showSizes = () => { sizeFit.textContent = sizeText(recipeSel.value, [Number(ncCtx.value), Number(ncPar.value)], own()); };
+    ncCtx.onchange = ncPar.onchange = showSizes;
+    const sizesNow = () => {
+      const r = recipes.find((x) => x.name === recipeSel.value) || {};
+      const size = (n) => ((r.variants || []).find((v) => v.name === n) || {}).cards || 1;
+      const lay = (r.layouts || []).find((x) => x.name === which.value);
+      return kindSel.value === 'layout' ? (lay ? lay.engines.map(size) : [1]) : [size(which.value)];
+    };
+    const showCards = (value) => {
+      const sizes = sizesNow();
+      fillCards(cardsIn, sizes, value, '');
+      const need = sizes.reduce((a, b) => a + b, 0);
+      const free = freeCards('');
+      fit.textContent = !list(L.cards).length ? '' : 'Free now: ' + (free.length ? (free.length === 1 ? 'card ' : 'cards ') + free.join(', ') : 'no card') + '. This needs ' + need +
+        (free.length >= need ? '.' : ': you can write it now, and start it when enough cards are free.');
+    };
     const portIn = h('input', { type: 'number', name: 'nc-port', min: '1024', max: '65535' });
     const fill = (keepChoice) => {
       const r = recipes.find((x) => x.name === recipeSel.value);
@@ -351,22 +480,29 @@
       else if (kindSel.value === 'variant' && r.default_variant) which.value = r.default_variant;
       const v = items.find((x) => x.name === which.value);
       about.textContent = v ? v.about : (kindSel.value === 'layout' ? 'This recipe has no router layout.' : '');
-      cardsIn.placeholder = kindSel.value === 'layout' ? 'groups parted by +, for example 0+1,2,3' : 'for example 1,2,3 (empty: from card 0 up)';
+      const had = cardsIn.value;
+      showCards('auto');
+      if (!keepChoice || !ncCtx.value) fillSizes(ncCtx, ncPar, ...own());
+      showSizes();
+      if (keepChoice && Array.from(cardsIn.options).some((o) => o.value === had)) cardsIn.value = had;
       portIn.placeholder = String(r.port || '');
     };
     recipeSel.onchange = kindSel.onchange = () => fill(false);
-    which.onchange = () => fill(true);
+    which.onchange = () => { fill(true); fillSizes(ncCtx, ncPar, ...own()); showSizes(); };
     fill(false);
     const write = () => go('model.config', { name: recipeSel.value, [kindSel.value]: which.value, gpus: val('nc-cards'), port: val('nc-port'),
+      context: ncCtx.value === String(own()[0]) ? '' : ncCtx.value, parallel: ncPar.value === String(own()[1]) ? '' : ncPar.value,
       instance: val('nc-name'), force: val('nc-force') });
     const fresh = recipes.length ? h('div', { class: 'form' },
       field('Recipe', recipeSel), field('Kind', kindSel), field('Variant or layout', which), about,
-      field("The host's cards", cardsIn), field('Port', portIn),
+      h('label', { class: 'field full' }, 'Cards', cardsIn), fit,
+      field('Context of each request', ncCtx), field('Requests at once (a router: in each engine)', ncPar), sizeFit, field('Port', portIn),
       field('Name of the instance', h('input', { type: 'text', name: 'nc-name', placeholder: 'empty: named after the recipe' })),
       h('div', { class: 'full' }, check('nc-force', 'Write over a config of this name, losing changes made to it by hand')),
       h('div', { class: 'full row' }, button('Write the config', write, 'primary'), h('span', { class: 'note' }, 'A config is a file under the data folder. It is yours to edit afterwards.')))
       : errNote(err(S.recipes) || 'There is no recipe in models/.');
 
+    if (recipes.length) liveFns.push(() => showCards(cardsIn.value));
     return [head('Serve', 'Start and stop Strata on the cards. The kit stops only what it started; stop a server of your own yourself before you start one here on the same cards.'),
       card('Instances', null, box, h('div', { class: 'row' }, button('What runs', () => go('serve.status')),
         button("Compare with the recipe's switches", () => go('model.switches', { dry_run: true })),
@@ -617,6 +753,12 @@
       rs.dispatchEvent(new Event('change'));
       if (Array.from(ws.options).some((o) => o.value === had['nc-which'])) ws.value = had['nc-which'];
       ws.dispatchEvent(new Event('change'));
+      const cs = document.querySelector('#view select[name="nc-cards"]');
+      if (Array.from(cs.options).some((o) => o.value === had['nc-cards'])) cs.value = had['nc-cards'];
+      for (const n of ['nc-ctx', 'nc-par']) {
+        const el = document.querySelector('#view select[name="' + n + '"]');
+        if (had[n]) { el.value = had[n]; el.dispatchEvent(new Event('change')); }
+      }
     }
   }
 

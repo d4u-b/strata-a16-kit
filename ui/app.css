@@ -85,6 +85,8 @@ a { color: var(--accent); }
 .card > header .sub { color: var(--ink-2); }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row.end { justify-content: flex-end; }
+.row.cards { margin: 8px 0 10px; gap: 8px 18px; }
+.row.cards select { width: auto; max-width: 100%; }
 .note { color: var(--ink-2); font-size: 13px; max-width: 80ch; }
 .error-note { color: var(--critical-text); }
 
