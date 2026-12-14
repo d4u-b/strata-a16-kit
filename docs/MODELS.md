@@ -24,6 +24,23 @@ Other models have other sequences. Qwen3.8-Flash-Next is `iq_pack.py` on shard 1
 drafter, and its own picture file. Read upstream's setup for the model you add, do not guess: search `setup.py` for
 the tool names.
 
+## Where the source files are
+
+Download the files once and put them anywhere under the models folder (`KIT_MODELS` in `site.env`). The kit looks
+first where the recipe says (`<KIT_MODELS>/Qwen4/<file>`), then for a file of that name and size up to five
+folders deep. `./kit model check <name>` prints where it found each one. Keep the published file names.
+
+For `qwen4-35b-a3b-gsq-rco-iq3_xxs`, from `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` at revision `57c1c9fe`:
+
+| File | Size | Used for |
+|---|---|---|
+| `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 15,537,914,144 bytes | the model and its draft layer |
+| `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | 40,960,917,696 bytes | the n-gram table (`--ple-gguf`) |
+| `mmproj-Qwen4-35B-A3B-BF16.gguf` | 902,822,048 bytes | pictures |
+
+Shard 2 is not read with this recipe: the BF16 table takes its place, as in the config that was measured. A shard 1
+downloaded before 2026-12-07 holds the earlier draft layer and has another size and checksum: the check says so.
+
 ## Stamps: when a file must be made again
 
 Strata writes a stamp beside every prepared file: `.strata-prepared.json` in a folder, `<file>.prepared.json` beside

@@ -25,8 +25,8 @@ def main(argv):
     if recorded != commit:
         raise Stop("strata/ is at %s, the kit's last commit records %s. Commit the new pin first (git add strata)." % (commit[:12], recorded[:12]))
     dest = os.path.abspath(a.out or out_dir("bundles", "%s-%s" % (rel, datetime.datetime.now().strftime("%Y%m%d-%H%M"))))
-    if os.path.exists(dest):
-        raise Stop("%s exists already" % dest)
+    if os.path.exists(dest) or os.path.exists(dest + ".tar"):
+        raise Stop("%s (or its .tar) exists already" % dest)
     if a.images:
         for kind in images.KINDS:
             arch = images.archive_path(kind)
@@ -41,6 +41,9 @@ def main(argv):
         return write(a, dest, rel, commit)
     except BaseException:
         shutil.rmtree(dest, ignore_errors=True)
+        for p in (dest + ".tar", dest + ".tar.json"):
+            if os.path.exists(p):
+                os.remove(p)
         raise
 
 
@@ -83,5 +86,9 @@ def write(a, dest, rel, commit):
     say("bundle of %s: %s  (%.2f GB)" % (rel, dest, total / 1e9))
     for n in names:
         say("  %10.1f MB  %s" % (os.path.getsize(os.path.join(dest, n)) / 1e6, n))
-    say("Carry the folder to the server and run there:  sh unpack.sh /path/to/strata-a16-kit")
+    tar = dest + ".tar"
+    run(["tar", "-C", os.path.dirname(dest), "-cf", tar, os.path.basename(dest)])
+    write_json(tar + ".json", {"file": os.path.basename(tar), "bytes": os.path.getsize(tar), "sha256": sha256_file(tar)})
+    say("one file to carry: %s  (%.2f GB, sha256 %s...)" % (tar, os.path.getsize(tar) / 1e9, sha256_file(tar)[:16]))
+    say("On the server:  tar xf %s && sh %s/unpack.sh /path/to/strata-a16-kit" % (os.path.basename(tar), os.path.basename(dest)))
     return 0

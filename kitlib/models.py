@@ -38,12 +38,43 @@ def load(name):
     return r
 
 
+_FOUND = {}
+
+
+def find_in_models(name, size=None):
+    """Where a file of this name is under the models folder, as the container sees it: the files need not sit
+    where the recipe says.  One file of that name (and of the recipe's size, when it gives one), at most five
+    folders deep; None when there is none, or more than one."""
+    key = (name, size)
+    if key not in _FOUND:
+        root, hits = models_dir(), []
+        for d, dirs, files in os.walk(root, followlinks=True):
+            if d[len(root):].count(os.sep) >= 5:
+                dirs[:] = []
+            dirs[:] = [x for x in dirs if not x.startswith(".")]
+            if name in files:
+                p = os.path.join(d, name)
+                if size is None or os.path.getsize(p) == size:
+                    hits.append(p)
+        _FOUND[key] = IN_MODELS + hits[0][len(root):] if len(hits) == 1 else None
+    return _FOUND[key]
+
+
+def source_path(s, p):
+    """The container path of a source file: where the recipe says, else where a file of that name is."""
+    want = fill(s["path"], p)
+    if os.path.exists(on_host(want)):
+        return want
+    name = os.path.basename(want)      # first a file of the right size; else one of that name, so its size is reported
+    return find_in_models(name, s.get("bytes")) or find_in_models(name) or want
+
+
 def places(r, instance=None):
     """The placeholders of a recipe, as the container sees them."""
     p = {"{models}": IN_MODELS, "{data}": IN_DATA, "{engine}": "/release/engine-" + r["geometry"],
          "{instance}": instance or r["name"], "{name}": r["name"]}
     for s in r["sources"]:
-        p["{src.%s}" % s["id"]] = fill(s["path"], p)
+        p["{src.%s}" % s["id"]] = source_path(s, p)
     for s in r["prepare"]:
         p["{out.%s}" % s["id"]] = fill(s["output"], p)
     return p
@@ -166,7 +197,7 @@ def source_rows(r, verify=False):
     cache = read_json(verified_cache(), {})
     rows = []
     for s in r["sources"]:
-        path = on_host(fill(s["path"], p))
+        path = on_host(p["{src.%s}" % s["id"]])
         if not os.path.exists(path):
             rows.append((s, path, "MISSING", False))
             continue
@@ -198,7 +229,7 @@ def check(name, rel=None, verify=False):
     say("model %s on release %s (geometry %s)" % (name, os.path.basename(rdir), r["geometry"]))
     rows = source_rows(r, verify)
     for s, path, state, ok in rows:
-        say("  source    %-12s %-58s %s" % (s["id"], os.path.basename(path), state))
+        say("  source    %-12s %-58s %s" % (s["id"], os.path.relpath(path, models_dir()), state))
     bad = [s["id"] for s, _, _, ok in rows if not ok]
     rc, out, err = in_run_image(rdir, CHECK, steps(r), quiet=True)
     if rc != 0:
@@ -218,15 +249,18 @@ def check(name, rel=None, verify=False):
     return bad, todo, r, rdir
 
 
-def prepare(name, rel=None, force=False, dry=False, verify=True):
+def prepare(name, rel=None, force=False, dry=False, verify=True, only=()):
     bad, todo, r, rdir = check(name, rel, verify=verify and not dry)
     need = {}
     for s in r["sources"]:
-        need[fill(s["path"], places(r))] = s
-    all_verified = all(st.startswith("ok") for _, _, st, _ in source_rows(r))
+        need[places(r)["{src.%s}" % s["id"]]] = s
+    for o in only:
+        if o not in [x["id"] for x in steps(r)]:
+            raise Stop("the recipe has no step %s. Steps: %s" % (o, ", ".join(x["id"] for x in steps(r))))
+    checked = set(s["id"] for s, _, st, _ in source_rows(r) if st.startswith("ok"))
     done = set()
     for s in steps(r):
-        redo = force or s["id"] in todo or (s["source"] in [x["output"] for x in steps(r) if x["id"] in done])
+        redo = force or s["id"] in todo or s["id"] in only or (s["source"] in [x["output"] for x in steps(r) if x["id"] in done])
         if not redo:
             continue
         src = need.get(s["source"])
@@ -237,7 +271,7 @@ def prepare(name, rel=None, force=False, dry=False, verify=True):
         done.add(s["id"])
         if dry:
             continue
-        s["verified"] = all_verified
+        s["verified"] = bool(src) and src["id"] in checked      # this step's own source file had the recipe's checksum
         rc, _, _ = in_run_image(rdir, STEP, s, write=True)
         if rc != 0:
             raise Stop("step %s failed. Nothing after it was run, and nothing half made is left in place of a good file." % s["id"])
@@ -254,7 +288,7 @@ def lock(name):
     r = load(name)
     p = places(r)
     for s in r["sources"]:
-        path = on_host(fill(s["path"], p))
+        path = on_host(p["{src.%s}" % s["id"]])
         if not os.path.exists(path):
             raise Stop("%s is not here: %s" % (s["id"], path))
         say("reading %s (%.1f GB)" % (os.path.basename(path), os.path.getsize(path) / 1e9))
@@ -280,10 +314,11 @@ def config(name, instance=None, force=False):
     for d in ("configs", "logs", "profiles"):
         os.makedirs(data_dir(d), exist_ok=True)
     write_json(path, json.loads(fill(json.dumps(r["config"]), places(r, instance))))
-    write_json(path[:-5] + ".kit.json", {"recipe": name, "geometry": r["geometry"], "release": "",
+    from .core import release_name
+    write_json(path[:-5] + ".kit.json", {"recipe": name, "geometry": r["geometry"], "release": release_name(),
                                         "host_gpus": r.get("host_gpus", [0, 1, 2, 3]), "restart": "no"})
-    say("wrote %s\n      %s  (the kit's own settings: release, cards, restart)\nStart it with: ./kit serve start %s"
-        % (path, path[:-5] + ".kit.json", instance))
+    say("wrote %s\n      %s  (the kit's own settings: release %s, cards, restart)\nStart it with: ./kit serve start %s"
+        % (path, path[:-5] + ".kit.json", release_name(), instance))
 
 
 def main(argv):
@@ -299,6 +334,7 @@ def main(argv):
             p.add_argument("--verify", action="store_true", help="read every source file and compare its checksum")
         if w == "prepare":
             p.add_argument("--force", action="store_true", help="run every step again")
+            p.add_argument("--step", action="append", default=[], metavar="ID", help="run this step again, and the steps that read what it makes")
             p.add_argument("--dry-run", action="store_true", help="print the steps, run nothing")
             p.add_argument("--no-verify", action="store_true", help="do not read the source files for their checksums")
         if w == "config":
@@ -308,7 +344,7 @@ def main(argv):
     if a.what == "check":
         check(a.name, a.release, a.verify)
     elif a.what == "prepare":
-        prepare(a.name, a.release, a.force, a.dry_run, not a.no_verify)
+        prepare(a.name, a.release, a.force, a.dry_run, not a.no_verify, tuple(a.step))
     elif a.what == "lock":
         lock(a.name)
     elif a.what == "config":
