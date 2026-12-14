@@ -67,10 +67,17 @@ your present server yourself when you want to switch.
 To try a config with no cards and no model, on either machine: `./kit serve start <instance> --mock`. It runs
 Strata's server from the release with its mock engine.
 
+## Later: small files instead of the bundle
+
+The bundle is for the first time. After it, `./kit sync make` writes one file with only what the server lacks:
+0.2 MB for a change to a recipe, 58 MB for a rebuilt engine. On the server: `./kit sync apply <file>`.
+[docs/SYNC.md](docs/SYNC.md) has the sizes, the first-time form without the build image (574 MB), and the way back
+from the server to the laptop.
+
 ## When things change
 
 - **A new Strata release:** [docs/UPDATING.md](docs/UPDATING.md). In short: `./kit source update v0.2.31`, fix
-  what does not apply, build, bundle, unpack on the server.
+  what does not apply, build, `./kit sync make`, apply on the server.
 - **A new model:** [docs/MODELS.md](docs/MODELS.md). A recipe in `models/` names the files, the conversion steps and
   the run config.
 - **A change to the A16 patches:** [patches/README.md](patches/README.md).
@@ -88,6 +95,7 @@ Strata's server from the release with its mock engine.
 ./kit serve plan|start|stop|logs <instance> ./kit serve status
 ./kit round <instance> [--name N] -- <harness arguments>
 ./kit bundle [--images] [--release]
+./kit sync make|apply|status|forget         small files after the first bundle (docs/SYNC.md)
 ```
 
 `./kit -v <command>` prints every command the kit runs. The kit itself needs Python 3.6 or newer, git, tar and
@@ -105,7 +113,7 @@ models/               one recipe per model
 harness/, results/    the A/B harness and what it measured on 4x A16
 scripts/              the build script that runs in the build image; unpack.sh of a bundle
 site.env              this machine's folders (not in git; see site.env.example)
-out/                  everything that is made (not in git): src, build, releases, images, bundles
+out/                  everything that is made (not in git): src, build, releases, images, bundles, sync
 ```
 
 `site.env` and `out/` never go into a commit. This repository is public: keep host paths, host names, user names

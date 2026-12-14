@@ -39,6 +39,9 @@ def main(argv):
         for kind in ("build", "run"):
             ref = image_ref(kind)
             have = image_id(ref)
+            if kind == "build" and r == "server" and not have:       # a server that only runs releases needs none
+                add(None, "build image %s is not here" % ref, "only needed to compile on this machine: ./kit image load <archive>")
+                continue
             add(bool(have), "%s image %s" % (kind, ref),
                 "./kit image build %s" % kind if r == "laptop" else "./kit image load <archive from the laptop>")
             if have:

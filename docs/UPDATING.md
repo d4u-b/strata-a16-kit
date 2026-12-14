@@ -1,6 +1,6 @@
 # A new Strata release
 
-The work is on the laptop. The server gets the result as a bundle.
+The work is on the laptop. The server gets the result as one small file ([SYNC.md](SYNC.md)).
 
 ## 1. Move the pin and try the patches
 
@@ -62,22 +62,26 @@ git -C strata diff <old>..<new> -- terminal/tools/iq_pack.py terminal/strata_con
 
 The laptop has no card. A build that compiles and an engine that prints its version is all it can show.
 
-## 4. Commit and bundle
+## 4. Commit and make the sync
 
 ```sh
 git add strata patches kit.json models && git commit -m "Strata v0.2.31"
-./kit bundle --release           # add --images when an image changed
+./kit sync status                # what the file would carry
+./kit sync make                  # the kit's commits, Strata's new commits, the new release's changed files,
+                                 # and the run image when Strata's Python packages changed
 ```
 
 ## 5. On the server
 
 ```sh
-sh unpack.sh /path/to/strata-a16-kit
 cd /path/to/strata-a16-kit
+./kit sync apply /path/to/<name>.tar
 ./kit doctor
-./kit source apply && ./kit build     # or use the prebuilt release from the bundle
 ./kit model check <name>              # says what must be prepared again for this release
 ```
+
+To compile on the server instead, it needs the build image once (`./kit sync make --build-image`, or the bundle).
+Then send the sync with `--no-release` and run `./kit source apply && ./kit build` there.
 
 Then measure before you switch. A new release can move the speed in either direction:
 
