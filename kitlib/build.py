@@ -94,6 +94,9 @@ def build(geometries, n_jobs, force=False):
         shutil.move(os.path.join(work, "engine"), dest)
         say("  " + last)
         built.append(g)
+    saved = link_same(rdir)
+    if saved:
+        say("the engines share their identical libraries: %.0f MB stored once" % (saved / 1e6))
     # the Python side: the same source tree's terminal/, as it is
     term = os.path.join(rdir, "terminal")
     stamp = read_json(os.path.join(rdir, "RELEASE.json"), {})
@@ -122,6 +125,31 @@ def build(geometries, n_jobs, force=False):
     for g, e in sorted(engines.items()):
         say("  engine-%s  %s  strata %s" % (g, e["version"], e["strata_sha256"][:12]))
     return rdir
+
+
+def link_same(rdir):
+    """The engine folders of a release each carry the same CUDA libraries (620 MB).  Keep one copy and hard-link
+    the others: every folder stays complete, the release and its bundle hold the bytes once.  Returns bytes saved."""
+    seen, saved = {}, 0
+    for d in sorted(n for n in os.listdir(rdir) if n.startswith("engine-")):
+        for name in sorted(os.listdir(os.path.join(rdir, d))):
+            p = os.path.join(rdir, d, name)
+            if not name.startswith("lib") or os.path.islink(p) or not os.path.isfile(p):
+                continue
+            key = (name, os.path.getsize(p))
+            first = seen.get(key)
+            if first is None:
+                seen[key] = p
+            elif not os.path.samefile(first, p) and sha256_file(first) == sha256_file(p):
+                tmp = p + ".link"
+                try:
+                    os.link(first, tmp)
+                    os.replace(tmp, p)
+                    saved += key[1]
+                except OSError:          # a file system without hard links: each folder keeps its own copy
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+    return saved
 
 
 def kit_commit():
