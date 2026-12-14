@@ -1,3 +1,66 @@
-# What was tested
+# What was tested, and what was not
 
-Written after the tests of the first version; see the next commit.
+First version of the kit, 2026-12-14. Everything below ran on the laptop: AlmaLinux 8.10 under WSL2, 12
+processors, 7.7 GB of memory, podman 4.9.4 rootless, no graphics card. **Nothing in this kit has run on the server
+yet.** The server's limits were taken from the facts collected there, not from a run.
+
+## Ran on the laptop
+
+| Part | What ran | Result |
+|---|---|---|
+| Source | `./kit source apply` on Strata v0.2.30 | tree `454d248987d4`, the same tree as the fork's engine commit `aab636e49`. The same hash again in two copies unpacked from bundles. A second apply writes 0 files. |
+| Source | `./kit source refresh` right after an apply | 0 patch files changed: patch files and commits convert both ways without loss. |
+| Source | `./kit source apply --with qwen4-iq3-kernel` | applies (2 files change), and a plain apply takes it out again. Not compiled. |
+| Update | `./kit source update` to Strata 0.2.29 | both patches apply, the release becomes `0.2.29-a16.1`, the changed watched files are listed. Not compiled. |
+| Update | `./kit source update` to Strata 0.2.26 | stops at the first patch and leaves the work tree in `git am` with the conflict marked. `refresh` and `build` refuse. |
+| Images | `./kit image build` | build image: CUDA 12.1.105, g++ 11.4.0, cmake 4.4.3, ninja 1.13.2, 7.2 GB. Run image: Python 3.12.16, numpy 2.5.3, pillow 13.0.0, 356 MB. |
+| Images | `./kit image save` | 3.1 GB and 0.1 GB as zstd archives. About 7 minutes. |
+| Build | `./kit build --geometry q4_lite --jobs 3` | 18 minutes. `strata 0.1.79`, `strata-vision`, three CUDA libraries, found through `$ORIGIN`. |
+| Build | `./kit build --geometry flash_next --jobs 3` | 15 minutes. `strata 0.1.79`. Both engines print their version in the run image, and every file matches its `SHA256SUMS`. The release is 860 MB: the libraries the two engines share are stored once. |
+| Model | `./kit model check --verify` on the published Qwen4 IQ3_XXS shard 1 and picture file (downloaded for this test) | both SHA-256 equal the recipe. The 41 GB n-gram table was not downloaded and is reported as missing. A file in another subfolder is found by its name; one of the wrong size is reported as such. |
+| Model | `./kit model prepare` on that shard | all four steps ran, about 5 minutes. Strata's `drafter_source.state` calls the drafter "current". Sizes and checksums below. |
+| Serve | `./kit serve start <instance> --mock`, a chat request with temperature 0.7, `--replace`, `logs`, `stop` | Strata's server from the release answers from the run image with the kit's config. A container the kit did not make is refused, for start and for stop. Without cards and without `--mock` the start is refused. |
+| Round | `./kit round <instance> --mock -- --arms base,m_ref,m_fast --rounds 1 --sample` | the harness starts and stops the server three times, each arm on the release's engine, and writes its summary. The numbers of a mock engine mean nothing. |
+| Bundle | `./kit bundle --images --release`, the one tar unpacked, `sh unpack.sh` into an empty folder with an **empty podman store** | 3.91 GB. Kit and submodule come up at the right commits with no network. Both images load with the ids they had. The release is unpacked with its hard links. `./kit doctor` is clean, `./kit build` finds both engines built, the mock server starts from the loaded image. About 9 minutes. |
+| Doctor | `./kit doctor` in the laptop role, and in the server role on this machine without cards | clean; and 6 plain failures for the missing cards and driver, no crash. |
+| Kit | `source status`, `image list`, `model list` with Python 3.6.8 | run. The other commands were run with Python 3.11 only. |
+
+### The converted files of the test
+
+Made from shard 1 with SHA-256 `6c9edd5e…b033`, by the tools of Strata 0.2.30. The same tools on the same file
+should give the same bytes on the server; a difference is worth a look. First 16 hex digits of each SHA-256:
+
+| File | Bytes | SHA-256 starts |
+|---|---|---|
+| `prepared/<model>/trunk40.gguf` | 15,051,128,128 (the size in Strata's own table) | `9d64929a3823271c` |
+| `packs/<model>/dense.bin` | 1,868,714,496 | `91a03984bc98782a` |
+| `packs/<model>/index.txt` | 79,235 | `024b7113f3711017` |
+| `packs/<model>/native_experts.txt` | 2,659 | `55791475adf3097e` |
+| `prepared/<model>/mtp-rt-blk40/dense.bin` | 67,713,024 | `cb512f573d974727` |
+| `prepared/<model>/mtp-rt-blk40/experts.bin` | 452,984,832 | `c123e97c0b9d763c` |
+| `profiles/<model>-uniform.bin` | 81,944 | `2d2b771dcf90d3a9` |
+
+## Not tested
+
+- **The server.** No command of the kit has run there. In particular:
+  - loading the image archives into the server's podman 4.2.0 store (the laptop has 4.9.4);
+  - a container with the cards (`--device /dev/nvidia*` and the two driver libraries as bind mounts). The kit
+    passes them the way the server's present start command does, as read from the facts;
+  - the build with many jobs on the server's file system;
+  - `./kit doctor` in the server role with cards.
+- **The release's engine on a card.** The source is the fork branch. An engine from the same engine sources plus
+  the optional kernel patch ran round 14. This binary, without that patch, has not run on a card.
+- **The prepared files in an engine.** They were made with Strata's tools and have the sizes Strata expects. No
+  engine has loaded them.
+- **A real round through `./kit round`.** Rounds 4 to 14 ran the same harness another way: it changed the config of
+  an existing container and restarted it. `./kit round` starts the server inside its own container. Only the mock
+  engine ran that way.
+- **Restart rules** (`--restart unless-stopped`) and what happens to an instance when the server reboots.
+- **Qwen3.8-Flash-Next.** Its engine is built. There is no recipe for it yet, and its model files were not
+  downloaded.
+- **A real upstream update.** v0.2.30 is the newest release today. The update path was tried backwards, to 0.2.29
+  and 0.2.26, and a conflict was not resolved to the end.
+- **Host cards chosen as a subset** (`host_gpus` other than all four). The kit passes them by device number; the
+  order inside the container was not checked.
+- Strata's own test suite on the patched tree was not run from the kit. It was run on the fork branch with the same
+  tree (see the pull request text there).

@@ -81,7 +81,7 @@ def load(path):
         if not shutil.which("zstd"):
             raise Stop("this archive is packed with zstd, which is not on this machine")
         import subprocess
-        z = subprocess.Popen(["zstd", "-dc", path], stdout=subprocess.PIPE)
+        z = subprocess.Popen(["zstd", "-dc", "-q", path], stdout=subprocess.PIPE)
         rc = subprocess.call([podman(), "load"], stdin=z.stdout)
         z.stdout.close()
         if z.wait() != 0 or rc != 0:
