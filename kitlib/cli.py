@@ -17,7 +17,8 @@ HELP = """strata-a16-kit
   ./kit release list|show           what is built
   ./kit model list|check|lock|prepare|config <name>   GGUF files -> what the engine loads
   ./kit serve plan|start|stop|status|logs <instance>  run a release on the cards (plan: show, start nothing)
-  ./kit bundle [--images] [--release]  everything to carry to the other machine, as files
+  ./kit bundle [--images] [--release]  everything to carry to the other machine, as files (4 GB, once)
+  ./kit sync make|apply|status|forget  after that: one small file with only what the other machine lacks
   ./kit round ...                   a measurement round with the harness
 
   -v before the command prints every command the kit runs.  Details: README.md, docs/
@@ -56,6 +57,9 @@ def main(argv):
         if cmd == "bundle":
             from . import bundle
             return bundle.main(rest)
+        if cmd == "sync":
+            from . import sync
+            return sync.main(rest)
         if cmd == "round":
             from . import rounds
             return rounds.main(rest)

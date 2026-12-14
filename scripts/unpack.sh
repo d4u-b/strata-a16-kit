@@ -1,16 +1,18 @@
 #!/bin/sh
-# Put a bundle in place on the server.  No network, no root.  Run it from the bundle's folder or give its path:
+# Put a bundle or a sync in place on the server.  No network, no root.  Run it from its folder or give its path:
 #     sh unpack.sh /path/to/strata-a16-kit
-# First time: makes the kit there.  Later: brings the kit that is there to the bundle's commit (fast-forward only:
-# local commits are never thrown away, the script stops and says so).  Then it loads the images and unpacks the
-# prebuilt release when the bundle has them, and runs ./kit doctor.
+# First time: makes the kit there.  Later: brings the kit that is there to the file's commit (fast-forward only:
+# local commits are never thrown away, the script stops and says so).
+# A bundle (./kit bundle): then it loads the images and unpacks the prebuilt release when the bundle has them, and
+# runs ./kit doctor.  A sync (./kit sync make): then the kit itself does the rest (./kit sync apply).
 set -eu
 B=$(cd "$(dirname "$0")" && pwd)
 K="${1:?give the folder of the kit, for example: sh unpack.sh \$HOME/strata-a16-kit}"
 cd "$B"
-sha256sum -c SHA256SUMS >/dev/null || { echo "a file of the bundle is damaged (see above): copy the bundle again"; exit 1; }
-echo "bundle files are whole"
-val() { sed -n "s/^ *\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" BUNDLE.json | head -1; }
+sha256sum -c SHA256SUMS >/dev/null || { echo "a file is damaged (see above): copy it again"; exit 1; }
+echo "the files are whole"
+INFO=BUNDLE.json; [ -f SYNC.json ] && INFO=SYNC.json
+val() { sed -n "s/^ *\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$INFO" | head -1; }
 BRANCH=$(val kit_branch); KIT=$(val kit_commit); PIN=$(val strata_commit); PRE=$(val prebuilt); REL=$(val release)
 if [ ! -d "$K/.git" ]; then
     [ -e "$K" ] && [ -n "$(ls -A "$K" 2>/dev/null)" ] && { echo "$K exists and is not a kit: give an empty or a new folder"; exit 1; }
@@ -18,12 +20,15 @@ if [ ! -d "$K/.git" ]; then
     git -C "$K" remote remove origin
     echo "made the kit in $K"
 else
-    [ -z "$(git -C "$K" status --porcelain --untracked-files=no)" ] || { echo "$K has changes that are not committed: commit or undo them first (git -C $K status)"; exit 1; }
+    [ -z "$(git -C "$K" status --porcelain --untracked-files=no --ignore-submodules=all)" ] || { echo "$K has changes that are not committed: commit or undo them first (git -C $K status)"; exit 1; }
     git -C "$K" fetch -q "$B/kit.bundle" "$BRANCH"
     git -C "$K" merge -q --ff-only FETCH_HEAD || { echo "$K has commits of its own that the bundle does not have: nothing was changed. Merge by hand: git -C $K merge FETCH_HEAD"; exit 1; }
     echo "brought the kit in $K to $(git -C "$K" rev-parse --short=12 HEAD)"
 fi
 [ "$(git -C "$K" rev-parse HEAD)" = "$KIT" ] || echo "note: the kit is at $(git -C "$K" rev-parse --short=12 HEAD), the bundle was made at $(echo "$KIT" | cut -c1-12)"
+if [ -f SYNC.json ]; then         # a sync: the kit that is in place now knows the rest
+    cd "$K" && exec ./kit sync apply "$B" --kit-done
+fi
 # Strata: the submodule's objects come from strata.bundle, never from the network
 S="$K/strata"
 if [ ! -e "$S/.git" ]; then

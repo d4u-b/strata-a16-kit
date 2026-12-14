@@ -91,4 +91,6 @@ def write(a, dest, rel, commit):
     write_json(tar + ".json", {"file": os.path.basename(tar), "bytes": os.path.getsize(tar), "sha256": sha256_file(tar)})
     say("one file to carry: %s  (%.2f GB, sha256 %s...)" % (tar, os.path.getsize(tar) / 1e9, sha256_file(tar)[:16]))
     say("On the server:  tar xf %s && sh %s/unpack.sh /path/to/strata-a16-kit" % (os.path.basename(tar), os.path.basename(dest)))
+    from . import sync
+    sync.note_bundle(dest)       # the next ./kit sync make carries only what came after this bundle
     return 0
