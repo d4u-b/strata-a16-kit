@@ -1,0 +1,1478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: d4u-b <147923581+d4u-b@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:47:32 +0700
+Subject: [PATCH] engine: output heads and large matrices on all cards of a
+ CUDA layer split (STRATA_HEAD_SPLIT, STRATA_DENSE_SPLIT), opt-in
+
+With a layer split, one request keeps one card busy at a time. These switches let the split's other cards compute a share
+of an output head (the model's and the draft layer's) and of the layers' large matrices. The rows come back into the
+owner's buffer before the next step, so every reader of it (argmax, sampling, penalties) stays as it is.
+
+Both are off by default. With neither set no object is made and the launches are the ones before.
+At start the engine compares the divided result with the whole one, bit by bit, and times both. A differing bit, cards
+that cannot copy to each other, too little memory, or a window size that gains nothing keeps the whole launch, with one
+log line that says why.
+
+  STRATA_HEAD_SPLIT=main|draft|all
+  STRATA_DENSE_SPLIT=in|all, STRATA_DENSE_SPLIT_BATCH=0 (divide only while one request runs), STRATA_DENSE_SPLIT_VIA=copy|direct
+
+Measured on 4x NVIDIA A16 (sm_86, CUDA 12.1, Linux), Qwen4-35B-A3B GSQ-RCO IQ3_XXS, layers 12/12/12/4, drafts on,
+requests with temperature 0.7, top-p 0.9 and repetition penalty 1.05, median of two rounds, tok/s:
+
+  both heads:                 one short 49.8 -> 56.9, one at 82,000 tokens 51.2 -> 57.5, two long 71.7 -> 76.1 in all,
+                              four short 95.8 and 98.1 (inside the noise)
+  and the matrices, one       one short 56.8 -> 61.5, one long 57.7 -> 62.2, two long 74.6 and 76.1,
+  request only:               four short 98.7 and 102.5
+  the matrices for several    two long 74.6 -> 55.4, four short 98.7 -> 57.9: that is why STRATA_DENSE_SPLIT_BATCH=0
+  requests too:               exists
+
+These engines were built from the 0.2.29 release with the same change (engine 0.1.78). There, the new engine with
+nothing divided gave the text of the engine before it, and its speed within the noise (`h_ref` in round 8, `o_ref` in
+round 10). This tree (0.2.30) builds with CUDA 12.1 for sm_86 and has not run on a GPU yet.
+Other cards were not measured. The numbers and how they were taken: tools/a16/RESULTS.md.
+
+CUDA only: on HIP, SYCL and Metal the new code is compiled out (STRATA_HAVE_HEAD_SPLIT).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ docs/MULTI_GPU.md                          |  25 ++
+ docs/SETTINGS.md                           |   4 +
+ engine/cmake/strata_gpu_engine.cmake       |   2 +-
+ engine/include/strata/core/dense_split.hpp |  79 ++++
+ engine/include/strata/core/head_split.hpp  |  74 ++++
+ engine/include/strata/core/mtp.hpp         |   4 +
+ engine/include/strata/core/verify.hpp      |   6 +
+ engine/src/core/dense_split.cu             | 417 +++++++++++++++++++++
+ engine/src/core/head_split.cpp             | 274 ++++++++++++++
+ engine/src/core/mtp.cpp                    |  14 +
+ engine/src/core/verify.cpp                 |  89 ++++-
+ engine/src/program/generate.cpp            |   8 +
+ terminal/data/settings-register.json       | 146 ++++++++
+ 13 files changed, 1128 insertions(+), 14 deletions(-)
+ create mode 100644 engine/include/strata/core/dense_split.hpp
+ create mode 100644 engine/include/strata/core/head_split.hpp
+ create mode 100644 engine/src/core/dense_split.cu
+ create mode 100644 engine/src/core/head_split.cpp
+
+diff --git a/docs/MULTI_GPU.md b/docs/MULTI_GPU.md
+index 212d59640..bb3c26246 100644
+--- a/docs/MULTI_GPU.md
++++ b/docs/MULTI_GPU.md
+@@ -202,6 +202,31 @@ tokens. The tokens are the serial loop's, up to CPU rounding.
+ `--remote-expert-opt` does something only with a helper cache; on a plain layer split it is inert.
+ The `STRATA_PIPELINE_*` tuning and test variables are read only with `STRATA_PIPELINE_DEBUG=1`.
+ 
++## Output heads on all cards (experimental)
++
++`STRATA_HEAD_SPLIT` is off by default. With a layer split on NVIDIA cards that can copy to each other directly, every card computes
++a share of an output head: `main` is the model's own head, `draft` is the draft layer's head, `all` is both. Each other card keeps a
++copy of its share, and the scores come back to the last card before a token is picked, so sampling and penalties work as without it.
++
++At start the engine compares the divided head with the whole one, bit by bit, and prints both times. If they differ, or a card has
++no room, that head stays on one card and the log says why. Not available on AMD, Intel and Mac.
++
++**Measured on:** 4x NVIDIA A16, Linux, CUDA 12.1, Qwen4-35B-A3B IQ3_XXS, layers 12 / 12 / 12 / 4, drafts on, sampled requests, two
++rounds. With `all`, one short request went from 49.8 to 56.9 tokens/s, one at about 82,000 tokens from 51.2 to 57.5, two long ones from
++71.7 to 76.1 in all. Four at once: 95.8 and 98.1, inside the noise. Other cards were not measured.
++
++## Large matrices on all cards (experimental)
++
++`STRATA_DENSE_SPLIT` is off by default. It does for the layers what `STRATA_HEAD_SPLIT` does for the heads, under the same conditions.
++`in` divides the matrices that read a mixer's input. `all` adds the mixers' output matrices. The experts are not divided.
++
++Each other card keeps a copy of its share. At start the engine compares every divided matrix with the whole one, bit by bit, and times
++them for windows of 1 to 4 tokens. A window size that gains nothing keeps whole matrices. If a bit differs, or a card has less than
++768 MiB of room after its share, the layers of that card stay as they were, and the log says why.
++
++With several requests the cards already work at the same time, so dividing may slow them down. `STRATA_DENSE_SPLIT_BATCH=0` divides only
++while one request runs. `STRATA_DENSE_SPLIT_VIA=copy` or `direct` forces one way of returning the rows. No speed has been measured yet.
++
+ ## Two models on two cards
+ 
+ The other way to use two cards is two models, one per card, each answering on its own. In the app, turn on **Run multiple
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index 79653a22d..f18499223 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -66,6 +66,9 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_DENSE_I8_TC` | number | NVIDIA and AMD | - |
+ | `STRATA_DENSE_I8_TC_L2ACT` | on / off | NVIDIA and AMD | - |
+ | `STRATA_DENSE_MMQ` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [prefill-ab.md](bench-results/2026-10-05-community-gfx1151/prefill-ab.md) |
++| `STRATA_DENSE_SPLIT` | text | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
++| `STRATA_DENSE_SPLIT_BATCH` | text | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
++| `STRATA_DENSE_SPLIT_VIA` | text | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_DENSE_XMX` | on / off | Intel Arc | - |
+ | `STRATA_DEQUANT_SIDE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_DETERMINISTIC` | on / off | NVIDIA and AMD | [DETERMINISTIC.md](DETERMINISTIC.md) |
+@@ -140,6 +143,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_HC_Q8_TC` | number | NVIDIA and AMD | - |
+ | `STRATA_HC_REQ8` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_HEAD_HOST` | on / off | NVIDIA and AMD | - |
++| `STRATA_HEAD_SPLIT` | text | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_HEAD_WIDE2` | on / off | NVIDIA and AMD | - |
+ | `STRATA_HIPBLASLT_MOE_MIN_B` | number | AMD | - |
+ | `STRATA_HIPBLASLT_TUNING` | on / off | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [AMD_HIP_PERFORMANCE.md](AMD_HIP_PERFORMANCE.md), [RADEON_780M.md](RADEON_780M.md) |
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index 37ba784cb..5ae42d093 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -334,7 +334,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
+   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+     src/core/remote_expert_opt.cu
+-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
++    src/core/expert_cache.cpp src/core/native_head.cpp src/core/head_split.cpp src/core/dense_split.cu src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
+     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
+     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
+   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+diff --git a/engine/include/strata/core/dense_split.hpp b/engine/include/strata/core/dense_split.hpp
+new file mode 100644
+index 000000000..3e60d43e7
+--- /dev/null
++++ b/engine/include/strata/core/dense_split.hpp
+@@ -0,0 +1,79 @@
++// include/strata/core/dense_split.hpp - STRATA_DENSE_SPLIT (opt-in, CUDA, a layer split): the other cards of the split compute
++// a share of the rows of a layer's large matrices, and the finished rows come back into the layer's own buffers.
++//
++// The card that runs the layer keeps all of every matrix. Each other card holds a copy of one slice. Matrices that read the same
++// input form a group: the input goes out once, every card computes its rows of all of them, and one block per card comes back.
++// Every buffer then holds exactly what the undivided matrices write, so the rest of the layer stays as it is.
++//
++//   STRATA_DENSE_SPLIT=in     the matrices that read a mixer's input (GDN: q/k/v and gate; QSA: q, k, v)
++//   STRATA_DENSE_SPLIT=all    these and the mixers' output matrices (also: 1)
++//   STRATA_DENSE_SPLIT_BATCH=0    one request only: the windows of several requests keep whole matrices
++//   STRATA_DENSE_SPLIT_VIA=copy|direct    how rows come back (a copy / written by the other card's kernel); unset: the faster
++//
++// At the start every group is compared bit by bit with the undivided matrices, and each kind of group is timed for 1 to 4 columns
++// both ways. A column count that gains nothing stays on one card. Any difference leaves the whole feature off for that stage.
++#pragma once
++
++#include "strata/core/head_split.hpp"
++
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++#define STRATA_HAVE_DENSE_SPLIT 1
++
++#include <array>
++#include <map>
++
++namespace strata::core {
++
++class DenseSplit {
++public:
++    struct Mat { int type = 0; const void* w = nullptr; int n_out = 0; };
++    struct Group { int kind = 0; int n_in = 0; std::vector<Mat> mats; };   // at most kMaxMats matrices; `kind`: the same shapes
++    static constexpr int kMaxMats = 3, kMaxCards = 5, kKinds = 4;
++
++    static bool asked();          // the switch names something to divide
++    static bool asked_out();      // the output matrices too
++    static bool batch_on();       // the windows of several requests too
++
++    /// Null with one log line when something is in the way. All weights live on the current device and must outlive this object.
++    /// Users that name the same groups share the slices and the check's verdict.
++    static std::unique_ptr<DenseSplit> make(std::vector<Group> groups, int max_t, const std::string& name);
++    ~DenseSplit();
++    DenseSplit(const DenseSplit&) = delete;
++    DenseSplit& operator=(const DenseSplit&) = delete;
++
++    /// The group whose first matrix is `w` is worth dividing for `T` columns.
++    bool takes(const void* w, int T) const;
++    /// Records the group of `w`: out[m][t][n_out] for each of its matrices, complete once `cs` gets past this point. `il_ready`
++    /// as in the caller: `xil` already holds the interleaved copy of `xq` (set when this call writes it).
++    void record(const void* w, const void* xq, void* xil, bool& il_ready, float* const* out, int T, cudaStream_t cs);
++
++private:
++    enum Via : int { kWhole = 0, kCopy = 1, kDirect = 2 };
++    struct Shared;
++    struct Peer {
++        int dev = -1;
++        void* xq = nullptr;
++        void* xil = nullptr;
++        float* out = nullptr;       // on this card (kCopy)
++        float* land = nullptr;      // its block on the owner's card
++        cudaStream_t stream = nullptr;
++        cudaEvent_t done = nullptr;
++    };
++    DenseSplit() = default;
++    bool open(const std::vector<int>& others, std::string& why);
++    bool check(const std::string& name, std::string& why);
++    void run(int g, Via via, const void* xq, void* xil, bool& il_ready, float* const* out, int T, cudaStream_t cs);
++
++    std::vector<Group> groups_;
++    std::map<const void*, int> by_w_;
++    int max_t_ = 0, home_ = -1;
++    int64_t max_rows_ = 0;          // of one group, all matrices
++    int max_in_ = 0;
++    cudaEvent_t in_ = nullptr;
++    float* packed_ = nullptr;       // the owner's own rows of several columns
++    std::vector<Peer> peers_;
++    std::shared_ptr<Shared> shared_;
++};
++
++}  // namespace strata::core
++#endif
+diff --git a/engine/include/strata/core/head_split.hpp b/engine/include/strata/core/head_split.hpp
+new file mode 100644
+index 000000000..dd93c0ac6
+--- /dev/null
++++ b/engine/include/strata/core/head_split.hpp
+@@ -0,0 +1,74 @@
++// include/strata/core/head_split.hpp - STRATA_HEAD_SPLIT (opt-in, CUDA, a layer split): the other cards of the split compute
++// a share of an output head's rows, and the finished logits come back into the caller's own buffer.
++//
++// The card that owns the head keeps ALL of its rows. Each other card gets a copy of one slice and computes it while the owner
++// computes the first slice. The logits buffer then holds exactly what the unsplit head writes, so every reader of it (argmax,
++// sampling, penalties, log-probs, the NaN guard) stays as it is.
++//
++//   STRATA_HEAD_SPLIT=main    the main output head
++//   STRATA_HEAD_SPLIT=draft   the draft layer's head
++//   STRATA_HEAD_SPLIT=all     both (also: 1)
++//
++// Before use, each one is compared with the unsplit head through a captured graph. It is left off, with one log line, when a bit
++// differs, when the cards cannot copy to each other, or when memory is short.
++#pragma once
++
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
++#define STRATA_HAVE_HEAD_SPLIT 1
++
++#include <cuda_runtime.h>
++
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace strata::core {
++
++/// The rows [begin, end) of each of `parts` cards: whole groups of 64 rows, the remainder in the last part.
++std::vector<int> head_split_bounds(int rows, int parts);
++
++/// Set once at startup by a layer split: every card of it. Empty (the default) keeps every head whole.
++void head_split_set_devices(const std::vector<int>& devices);
++const std::vector<int>& head_split_devices();
++
++class HeadSplit {
++public:
++    /// `what` is "main" or "draft". Null when the switch does not ask for it, there is no second card, or a check failed.
++    /// `weights` (rows x row of `type`) lives on the current device and must outlive this object. Users that name the same
++    /// `weights` share the slices; buffers, streams and events are each user's own.
++    static std::unique_ptr<HeadSplit> make(const char* what, int type, const void* weights, int n_in, int n_out, int max_t);
++    ~HeadSplit();
++    HeadSplit(const HeadSplit&) = delete;
++    HeadSplit& operator=(const HeadSplit&) = delete;
++
++    int max_t() const { return max_t_; }
++    /// Records (or runs) the head on `T` columns of q8_1 activations: logits[T][n_out], complete and in order once `cs` gets
++    /// past this point. `xil` (may be null) is the scratch of the interleaved copy. Throws as native_mmvq does.
++    void record(const void* xq, void* xil, float* logits, int T, cudaStream_t cs);
++
++private:
++    struct Slices;
++    struct Peer {
++        int dev = -1, begin = 0, rows = 0;
++        const void* weights = nullptr;
++        void* xq = nullptr;
++        void* xil = nullptr;
++        float* logits = nullptr;
++        cudaStream_t stream = nullptr;
++        cudaEvent_t done = nullptr;
++    };
++    HeadSplit() = default;
++    bool open(const void* weights, std::string& why);
++    bool check(const char* what, std::string& why);
++    void whole(const void* xq, void* xil, float* logits, int T, cudaStream_t cs) const;
++
++    int type_ = 0, n_in_ = 0, n_out_ = 0, max_t_ = 0, home_ = -1, home_rows_ = 0;
++    const void* weights_ = nullptr;
++    cudaEvent_t in_ = nullptr;
++    float* packed_ = nullptr;   // the owner's rows of several columns
++    std::vector<Peer> peers_;
++    std::shared_ptr<Slices> slices_;
++};
++
++}  // namespace strata::core
++#endif
+diff --git a/engine/include/strata/core/mtp.hpp b/engine/include/strata/core/mtp.hpp
+index a6c0607d3..9817caadf 100644
+--- a/engine/include/strata/core/mtp.hpp
++++ b/engine/include/strata/core/mtp.hpp
+@@ -19,6 +19,7 @@
+ //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
+ #pragma once
+ 
++#include "strata/core/head_split.hpp"
+ #include "strata/core/layer.hpp"
+ #include "strata/core/pinned_ring.hpp"
+ #include "strata/core/session.hpp"
+@@ -315,6 +316,9 @@ private:
+     SessionState* ple_ss_ = nullptr;
+     const WeightTable* wt_ = nullptr;
+     const NativeHead* head_ = nullptr;
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++    std::unique_ptr<HeadSplit> head_split_;   ///< STRATA_HEAD_SPLIT: the split's other cards compute a share of the head (null: whole)
++#endif
+     const float* window_R_ = nullptr;
+     int max_t_ = 0;
+     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index a49960811..580cc3db3 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -24,6 +24,8 @@
+ #include <array>
+ #include <cstdio>
+ 
++#include "strata/core/dense_split.hpp"
++#include "strata/core/head_split.hpp"
+ #include "strata/core/expert_source.hpp"
+ #include "strata/core/flag_order.hpp"
+ #include "strata/core/layer.hpp"
+@@ -780,6 +782,10 @@ private:
+     SessionState* ss_ = nullptr;
+     VerifyHits hits_;
+     const NativeHead* head_ = nullptr;
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++    std::unique_ptr<HeadSplit> head_split_;   ///< STRATA_HEAD_SPLIT: the split's other cards compute a share of the head (null: whole)
++    std::unique_ptr<DenseSplit> dense_split_; ///< STRATA_DENSE_SPLIT: they compute a share of the layers' large matrices (null: whole)
++#endif
+     mutable bool split_logits_materialized_ = false;
+     void ensure_full_logits(int T, bool sync) const;
+     int max_t_ = 0;
+diff --git a/engine/src/core/dense_split.cu b/engine/src/core/dense_split.cu
+new file mode 100644
+index 000000000..d2f6bc857
+--- /dev/null
++++ b/engine/src/core/dense_split.cu
+@@ -0,0 +1,417 @@
++#include "strata/core/dense_split.hpp"
++
++#if defined(STRATA_HAVE_DENSE_SPLIT)
++#include "strata/kernels/native_mmvq.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <stdexcept>
++
++namespace strata::core {
++namespace {
++
++constexpr int kParts = DenseSplit::kMaxMats * DenseSplit::kMaxCards;
++
++/// Where each block of computed rows goes: dst[t * stride + r] = src[t * rows + r].
++struct Place {
++    int n = 0, T = 0;
++    const float* src[kParts];
++    float* dst[kParts];
++    int rows[kParts], stride[kParts];
++    int end[kParts];   // running count of rows * T
++};
++
++__global__ void place_rows(const Place p) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= p.end[p.n - 1]) return;
++    int k = 0;
++    while (i >= p.end[k]) ++k;
++    const int j = i - (k > 0 ? p.end[k - 1] : 0);
++    const int t = j / p.rows[k], r = j - t * p.rows[k];
++    p.dst[k][(size_t) t * (size_t) p.stride[k] + (size_t) r] = p.src[k][j];
++}
++
++struct OnDev {
++    int prev = -1;
++    explicit OnDev(int dev) { if (cudaGetDevice(&prev) != cudaSuccess) prev = -1; (void) cudaSetDevice(dev); }
++    ~OnDev() { if (prev >= 0) (void) cudaSetDevice(prev); }
++};
++
++void ck(cudaError_t e, const char* what) {
++    if (e != cudaSuccess) throw std::runtime_error(std::string("dense split: ") + what + ": " + cudaGetErrorString(e));
++}
++
++void rows_of(int type, const void* w, const void* xq, void* xil, bool& il_ready, float* y, int n_in, int n_out, int T, cudaStream_t s) {
++    using namespace strata::kernels;
++    if (xil != nullptr && native_mmvq_il_supported(type, T, n_out)) {
++        if (T >= 2 && !il_ready) { native_q8_1_interleave(xq, xil, n_in, T, s); il_ready = true; }
++        native_mmvq_il(type, w, xq, xil, y, n_in, n_out, T, s);
++    } else {
++        native_mmvq(type, w, xq, y, n_in, n_out, T, s);
++    }
++}
++
++bool peer_access(int from, int to) {
++    int can = 0;
++    if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || can == 0) { (void) cudaGetLastError(); return false; }
++    const OnDev on(from);
++    const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
++    if (e == cudaSuccess) return true;
++    (void) cudaGetLastError();
++    return e == cudaErrorPeerAccessAlreadyEnabled;
++}
++
++std::mutex& registry_mutex() { static std::mutex m; return m; }
++std::string env_of(const char* v) { return v != nullptr ? std::string(v) : std::string(); }
++
++}  // namespace
++
++/// What every user of the same groups shares: the slices on the other cards and the check's verdict.
++struct DenseSplit::Shared {
++    struct Card { int dev; void* base; };
++    std::vector<Card> cards;
++    std::vector<std::array<std::array<const void*, kMaxCards>, kMaxMats>> slice;   // [group][matrix][card], card 0 = the owner
++    std::vector<std::array<std::vector<int>, kMaxMats>> bound;                        // [group][matrix]: the first row of each card, n_out
++    bool checked = false;
++    int via[kKinds][9] = {};
++    size_t card_bytes = 0;
++    ~Shared() {
++        for (Card& c : cards) { const OnDev on(c.dev); if (c.base) cudaFree(c.base); }
++        (void) cudaGetLastError();
++    }
++};
++
++bool DenseSplit::asked() {
++    static const std::string s = env_of(std::getenv("STRATA_DENSE_SPLIT"));
++    return s == "in" || s == "all" || s == "1";
++}
++bool DenseSplit::asked_out() {
++    static const std::string s = env_of(std::getenv("STRATA_DENSE_SPLIT"));
++    return s == "all" || s == "1";
++}
++bool DenseSplit::batch_on() {
++    static const std::string s = env_of(std::getenv("STRATA_DENSE_SPLIT_BATCH"));
++    return s.empty() || std::atoi(s.c_str()) != 0;
++}
++
++DenseSplit::~DenseSplit() {
++    for (Peer& p : peers_) {
++        const OnDev on(p.dev);
++        if (p.stream) { (void) cudaStreamSynchronize(p.stream); (void) cudaStreamDestroy(p.stream); }
++        if (p.done) (void) cudaEventDestroy(p.done);
++        if (p.xq) cudaFree(p.xq);
++        if (p.xil) cudaFree(p.xil);
++        if (p.out) cudaFree(p.out);
++    }
++    if (home_ >= 0) {
++        const OnDev on(home_);
++        for (Peer& p : peers_) if (p.land) cudaFree(p.land);
++        if (in_) (void) cudaEventDestroy(in_);
++        if (packed_) cudaFree(packed_);
++    }
++    (void) cudaGetLastError();
++}
++
++std::unique_ptr<DenseSplit> DenseSplit::make(std::vector<Group> groups, int max_t, const std::string& name) {
++    const std::vector<int>& devs = head_split_devices();
++    if (!asked() || devs.size() < 2 || groups.empty()) return nullptr;
++    std::unique_ptr<DenseSplit> d(new DenseSplit());
++    d->groups_ = std::move(groups);
++    d->max_t_ = std::min(max_t, 8);   // native_mmvq's columns
++    std::string why;
++    bool ok = false;
++    try {
++        if (cudaGetDevice(&d->home_) != cudaSuccess) throw std::runtime_error("no current card");
++        std::vector<int> others;
++        for (int x : devs) if (x != d->home_ && std::find(others.begin(), others.end(), x) == others.end()) others.push_back(x);
++        ok = d->open(others, why) && d->check(name, why);
++    } catch (const std::exception& e) {
++        why = e.what();
++    }
++    if (ok) return d;
++    (void) cudaGetLastError();
++    std::fprintf(stderr, "strata: STRATA_DENSE_SPLIT: %s stay on one card: %s\n", name.c_str(), why.c_str());
++    return nullptr;
++}
++
++bool DenseSplit::open(const std::vector<int>& others, std::string& why) {
++    using namespace strata::kernels;
++    if (others.empty()) { why = "the layer split has no other card"; return false; }
++    if ((int) others.size() + 1 > kMaxCards) { why = "more than " + std::to_string(kMaxCards) + " cards"; return false; }
++    if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) { why = "STRATA_PEER_NO_P2P is set"; return false; }
++    for (int d : others)
++        if (!peer_access(home_, d) || !peer_access(d, home_)) {
++            why = "cards " + std::to_string(home_) + " and " + std::to_string(d) + " cannot copy to each other directly";
++            return false;
++        }
++    const int cards = (int) others.size() + 1;
++    for (size_t g = 0; g < groups_.size(); ++g) {
++        const Group& gr = groups_[g];
++        if (gr.mats.empty() || (int) gr.mats.size() > kMaxMats || gr.kind < 0 || gr.kind >= kKinds) { why = "an unknown layer shape"; return false; }
++        int64_t rows = 0;
++        for (const Mat& m : gr.mats) {
++            if (m.w == nullptr || !native_mmvq_supported(m.type)) { why = "a matrix of an unsupported type"; return false; }
++            if (m.n_out < 64 * cards) { why = "too few rows"; return false; }
++            rows += m.n_out;
++        }
++        max_rows_ = std::max(max_rows_, rows);
++        max_in_ = std::max(max_in_, gr.n_in);
++        by_w_[gr.mats[0].w] = (int) g;
++    }
++
++    {   // the slices: one block per other card, made by whoever asks first
++        static std::map<const void*, std::weak_ptr<Shared>> registry;
++        const std::lock_guard<std::mutex> lock(registry_mutex());
++        const void* key = groups_[0].mats[0].w;
++        shared_ = registry[key].lock();
++        if (shared_ != nullptr && shared_->slice.size() != groups_.size()) { why = "another user divides these layers differently"; return false; }
++        if (shared_ == nullptr) {
++            auto s = std::make_shared<Shared>();
++            s->slice.resize(groups_.size());
++            s->bound.resize(groups_.size());
++            std::vector<size_t> need((size_t) cards, 0);
++            for (int pass = 0; pass < 2; ++pass) {   // 0: how much each card needs; 1: the copies
++                if (pass == 1)
++                    for (int c = 1; c < cards; ++c) {
++                        const OnDev on(others[(size_t) c - 1]);
++                        size_t free_b = 0, total_b = 0;
++                        ck(cudaMemGetInfo(&free_b, &total_b), "memory");
++                        void* p = nullptr;
++                        if (free_b < need[(size_t) c] + ((size_t) 768 << 20) || cudaMalloc(&p, need[(size_t) c]) != cudaSuccess) {
++                            why = "not enough memory on card " + std::to_string(others[(size_t) c - 1]) + " (" + std::to_string(free_b >> 20) +
++                                  " MiB free, " + std::to_string(need[(size_t) c] >> 20) + " MiB and 768 MiB of room needed)";
++                            return false;
++                        }
++                        s->cards.push_back({others[(size_t) c - 1], p});
++                        s->card_bytes = std::max(s->card_bytes, need[(size_t) c]);
++                    }
++                std::fill(need.begin(), need.end(), (size_t) 0);
++                for (size_t g = 0; g < groups_.size(); ++g)
++                    for (size_t m = 0; m < groups_[g].mats.size(); ++m) {
++                        const Mat& mt = groups_[g].mats[m];
++                        const size_t row_b = native_mmvq_weight_bytes(mt.type, groups_[g].n_in, 1);
++                        const std::vector<int> b = head_split_bounds(mt.n_out, cards);
++                        s->bound[g][m] = b;
++                        s->slice[g][m][0] = mt.w;
++                        for (int c = 1; c < cards; ++c) {
++                            const size_t bytes = (size_t) (b[(size_t) c + 1] - b[(size_t) c]) * row_b;
++                            if (pass == 1) {
++                                void* to = (uint8_t*) s->cards[(size_t) c - 1].base + need[(size_t) c];
++                                s->slice[g][m][(size_t) c] = to;
++                                ck(cudaMemcpyPeer(to, others[(size_t) c - 1], (const uint8_t*) mt.w + (size_t) b[(size_t) c] * row_b, home_, bytes),
++                                   "copying a slice");
++                            }
++                            need[(size_t) c] += (bytes + 255) / 256 * 256;
++                        }
++                    }
++            }
++            registry[key] = s;
++            shared_ = s;
++        }
++    }
++
++    const size_t block = (size_t) max_t_ * (size_t) max_rows_ * sizeof(float);
++    ck(cudaEventCreateWithFlags(&in_, cudaEventDisableTiming), "event");
++    ck(cudaMalloc((void**) &packed_, block), "buffers");
++    peers_.resize(others.size());
++    for (size_t i = 0; i < others.size(); ++i) {
++        Peer& p = peers_[i];
++        p.dev = others[i];
++        ck(cudaMalloc((void**) &p.land, block), "buffers");
++        const OnDev on(p.dev);
++        ck(cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking), "stream");
++        ck(cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming), "event");
++        ck(cudaMalloc(&p.xq, native_q8_1_bytes(max_in_, max_t_)), "buffers");
++        ck(cudaMalloc(&p.xil, native_q8_1_il_bytes(max_in_, std::max(4, max_t_))), "buffers");
++        ck(cudaMalloc((void**) &p.out, block), "buffers");
++    }
++    return true;
++}
++
++bool DenseSplit::takes(const void* w, int T) const {
++    const auto it = by_w_.find(w);
++    if (it == by_w_.end() || T < 1 || T > max_t_) return false;
++    return shared_->via[groups_[(size_t) it->second].kind][T] != kWhole;
++}
++
++void DenseSplit::record(const void* w, const void* xq, void* xil, bool& il_ready, float* const* out, int T, cudaStream_t cs) {
++    const int g = by_w_.at(w);
++    run(g, (Via) shared_->via[groups_[(size_t) g].kind][T], xq, xil, il_ready, out, T, cs);
++}
++
++void DenseSplit::run(int g, Via via, const void* xq, void* xil, bool& il_ready, float* const* out, int T, cudaStream_t cs) {
++    const Group& gr = groups_[(size_t) g];
++    const int nm = (int) gr.mats.size();
++    if (via == kWhole) {
++        for (int m = 0; m < nm; ++m) rows_of(gr.mats[(size_t) m].type, gr.mats[(size_t) m].w, xq, xil, il_ready, out[m], gr.n_in,
++                                             gr.mats[(size_t) m].n_out, T, cs);
++        return;
++    }
++    const auto& bound = shared_->bound[(size_t) g];
++    const auto& slice = shared_->slice[(size_t) g];
++    Place pl;
++    pl.T = T;
++    auto place = [&](const float* src, int m, int begin, int rows) {
++        const int k = pl.n++;
++        pl.src[k] = src; pl.dst[k] = out[m] + begin; pl.rows[k] = rows; pl.stride[k] = gr.mats[(size_t) m].n_out;
++        pl.end[k] = (k > 0 ? pl.end[k - 1] : 0) + rows * T;
++    };
++    ck(cudaEventRecord(in_, cs), "start");
++    const size_t xq_bytes = strata::kernels::native_q8_1_bytes(gr.n_in, T);
++    for (size_t i = 0; i < peers_.size(); ++i) {
++        Peer& p = peers_[i];
++        const OnDev on(p.dev);
++        ck(cudaStreamWaitEvent(p.stream, in_, 0), "start");
++        ck(cudaMemcpyAsync(p.xq, xq, xq_bytes, cudaMemcpyDeviceToDevice, p.stream), "sending the input");
++        float* const to = via == kDirect ? p.land : p.out;
++        bool p_il = false;
++        size_t at = 0;
++        for (int m = 0; m < nm; ++m) {
++            const int begin = bound[(size_t) m][i + 1], rows = bound[(size_t) m][i + 2] - begin;
++            rows_of(gr.mats[(size_t) m].type, slice[(size_t) m][i + 1], p.xq, xil != nullptr ? p.xil : nullptr, p_il, to + at, gr.n_in, rows, T, p.stream);
++            place(p.land + at, m, begin, rows);
++            at += (size_t) rows * (size_t) T;
++        }
++        if (via == kCopy) ck(cudaMemcpyAsync(p.land, p.out, at * sizeof(float), cudaMemcpyDeviceToDevice, p.stream), "returning the rows");
++        ck(cudaEventRecord(p.done, p.stream), "end");
++    }
++    // the owner's rows: one column goes straight into place, several are computed packed and placed with the others'
++    size_t at = 0;
++    for (int m = 0; m < nm; ++m) {
++        const int rows = bound[(size_t) m][1];
++        float* const y = T == 1 ? out[m] : packed_ + at;
++        rows_of(gr.mats[(size_t) m].type, gr.mats[(size_t) m].w, xq, xil, il_ready, y, gr.n_in, rows, T, cs);
++        if (T > 1) place(y, m, 0, rows);
++        at += (size_t) rows * (size_t) T;
++    }
++    for (Peer& p : peers_) ck(cudaStreamWaitEvent(cs, p.done, 0), "end");
++    place_rows<<<(unsigned) ((pl.end[pl.n - 1] + 255) / 256), 256, 0, cs>>>(pl);
++    ck(cudaGetLastError(), "placing the rows");
++}
++
++// Every group against its undivided matrices, bit by bit, for every column count and both ways back; then one group of each kind is timed
++// in a captured graph that runs it 8 times in a row, as the engine's windows run one layer after another.
++bool DenseSplit::check(const std::string& name, std::string& why) {
++    using namespace strata::kernels;
++    Shared& sh = *shared_;
++    static std::mutex check_mutex;
++    const std::lock_guard<std::mutex> lock(check_mutex);
++    if (sh.checked) return true;
++    const std::string want = env_of(std::getenv("STRATA_DENSE_SPLIT_VIA"));
++    const int T = max_t_, timed = std::min(max_t_, 4);
++    constexpr int kChain = 8;
++    struct Bufs {
++        std::vector<void*> p;
++        cudaStream_t cs = nullptr;
++        cudaGraphExec_t exec = nullptr;
++        ~Bufs() {
++            if (cs) (void) cudaStreamSynchronize(cs);
++            if (exec) (void) cudaGraphExecDestroy(exec);
++            for (void* q : p) cudaFree(q);
++            if (cs) (void) cudaStreamDestroy(cs);
++        }
++        void* get(size_t n) { void* q = nullptr; ck(cudaMalloc(&q, n), "check buffers"); p.push_back(q); return q; }
++    } m;
++    ck(cudaStreamCreateWithFlags(&m.cs, cudaStreamNonBlocking), "check stream");
++    const size_t cells = (size_t) T * (size_t) max_rows_;
++    float* const x = (float*) m.get((size_t) T * (size_t) max_in_ * sizeof(float));
++    void* const xq = m.get(native_q8_1_bytes(max_in_, T));
++    void* const xil = m.get(native_q8_1_il_bytes(max_in_, std::max(4, T)));
++    float* const y = (float*) m.get(cells * sizeof(float));
++    std::vector<float> hx((size_t) T * (size_t) max_in_), one(cells), two(cells);
++    uint32_t r = 2463534242u;   // xorshift: a fixed input, the same at every start
++    for (float& v : hx) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; v = (float) ((int32_t) r) / 2147483648.0f; }
++    ck(cudaMemcpy(x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "check input");
++
++    auto outs = [&](const Group& g, int n, float* (&out)[kMaxMats]) {
++        size_t at = 0;
++        for (size_t k = 0; k < g.mats.size(); ++k) { out[k] = y + at; at += (size_t) n * (size_t) g.mats[k].n_out; }
++        return at;
++    };
++    auto once = [&](int g, Via via, int n, std::vector<float>& to) {
++        float* out[kMaxMats] = {};
++        const size_t used = outs(groups_[(size_t) g], n, out);
++        ck(cudaMemsetAsync(y, 0xff, used * sizeof(float), m.cs), "check");
++        native_quantize_q8_1(x, xq, groups_[(size_t) g].n_in, n, m.cs);
++        bool il = false;
++        run(g, via, xq, xil, il, out, n, m.cs);
++        ck(cudaStreamSynchronize(m.cs), "check run");
++        ck(cudaMemcpy(to.data(), y, used * sizeof(float), cudaMemcpyDeviceToHost), "check output");
++        return used;
++    };
++    for (size_t g = 0; g < groups_.size(); ++g)
++        for (int n = 1; n <= T; ++n) {
++            const size_t used = once((int) g, kWhole, n, one);
++            for (const Via via : {kCopy, kDirect}) {
++                (void) once((int) g, via, n, two);
++                if (std::memcmp(one.data(), two.data(), used * sizeof(float)) != 0) {
++                    why = "group " + std::to_string(g) + " differs from the whole matrices (" + std::to_string(n) + " columns, " +
++                          (via == kCopy ? "copied" : "written directly") + ")";
++                    return false;
++                }
++            }
++        }
++
++    static const char* const kinds[kKinds] = {"GDN in", "QSA in", "GDN out", "QSA out"};
++    std::string times;
++    bool any = false;
++    for (int kind = 0; kind < kKinds; ++kind) {
++        int g = -1;
++        for (size_t i = 0; i < groups_.size() && g < 0; ++i) if (groups_[i].kind == kind) g = (int) i;
++        if (g < 0) continue;
++        times += std::string("; ") + kinds[kind];
++        for (int n = 1; n <= timed; ++n) {
++            float* out[kMaxMats] = {};
++            (void) outs(groups_[(size_t) g], n, out);
++            native_quantize_q8_1(x, xq, groups_[(size_t) g].n_in, n, m.cs);
++            ck(cudaStreamSynchronize(m.cs), "check");
++            double us[3] = {1e9, 1e9, 1e9};
++            for (const Via via : {kWhole, kCopy, kDirect}) {
++                ck(cudaStreamBeginCapture(m.cs, cudaStreamCaptureModeThreadLocal), "check capture");
++                std::string failed;
++                try {
++                    for (int k = 0; k < kChain; ++k) { bool il = false; run(g, via, xq, xil, il, out, n, m.cs); }
++                } catch (const std::exception& e) { failed = e.what(); }
++                cudaGraph_t gr = nullptr;
++                const cudaError_t ce = cudaStreamEndCapture(m.cs, &gr);
++                const cudaError_t ie = failed.empty() && ce == cudaSuccess ? cudaGraphInstantiate(&m.exec, gr, 0) : ce;
++                if (gr) (void) cudaGraphDestroy(gr);
++                if (!failed.empty()) { why = failed; return false; }
++                ck(ie, "check capture");
++                for (int k = 0; k < 8; ++k) {
++                    const auto t0 = std::chrono::steady_clock::now();
++                    ck(cudaGraphLaunch(m.exec, m.cs), "check launch");
++                    ck(cudaStreamSynchronize(m.cs), "check launch");
++                    const double d = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kChain;
++                    if (k > 1) us[via] = std::min(us[via], d);
++                }
++                ck(cudaGraphExecDestroy(m.exec), "check");
++                m.exec = nullptr;
++            }
++            Via best = us[kDirect] < us[kCopy] ? kDirect : kCopy;
++            if (want == "copy") best = kCopy;
++            if (want == "direct") best = kDirect;
++            if (us[best] > 0.97 * us[kWhole]) best = kWhole;
++            sh.via[kind][n] = best;
++            any = any || best != kWhole;
++            char b[96];
++            std::snprintf(b, sizeof b, "%s %d: %.0f -> %.0f copied, %.0f direct%s", n > 1 ? "," : "", n, us[kWhole], us[kCopy], us[kDirect],
++                          best == kWhole ? " (kept whole)" : "");
++            times += b;
++        }
++        for (int n = timed + 1; n <= 8; ++n) sh.via[kind][n] = sh.via[kind][timed];
++    }
++    if (!any) { why = "dividing them gains nothing" + times; return false; }
++    sh.checked = true;
++    std::fprintf(stderr, "strata: STRATA_DENSE_SPLIT: %s: %zu groups of matrices on %zu cards, output identical, up to %zu MiB on each other card; "
++                         "us by columns%s\n", name.c_str(), groups_.size(), peers_.size() + 1, sh.card_bytes >> 20, times.c_str());
++    return true;
++}
++
++}  // namespace strata::core
++#endif
+diff --git a/engine/src/core/head_split.cpp b/engine/src/core/head_split.cpp
+new file mode 100644
+index 000000000..862ff9723
+--- /dev/null
++++ b/engine/src/core/head_split.cpp
+@@ -0,0 +1,274 @@
++#include "strata/core/head_split.hpp"
++
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++#include "strata/kernels/native_mmvq.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <stdexcept>
++
++namespace strata::core {
++namespace {
++
++struct OnDev {
++    int prev = -1;
++    explicit OnDev(int dev) { if (cudaGetDevice(&prev) != cudaSuccess) prev = -1; (void) cudaSetDevice(dev); }
++    ~OnDev() { if (prev >= 0) (void) cudaSetDevice(prev); }
++};
++
++void ck(cudaError_t e, const char* what) {
++    if (e != cudaSuccess) throw std::runtime_error(std::string("head split: ") + what + ": " + cudaGetErrorString(e));
++}
++
++bool wanted(const char* what) {
++    const char* v = std::getenv("STRATA_HEAD_SPLIT");
++    if (v == nullptr || v[0] == '\0') return false;
++    const std::string s(v);
++    return s == "all" || s == "1" || s == what;
++}
++
++bool peer_access(int from, int to) {
++    int can = 0;
++    if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || can == 0) { (void) cudaGetLastError(); return false; }
++    const OnDev on(from);
++    const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
++    if (e == cudaSuccess) return true;
++    (void) cudaGetLastError();
++    return e == cudaErrorPeerAccessAlreadyEnabled;
++}
++
++std::vector<int>& devices() { static std::vector<int> d; return d; }
++std::mutex& registry_mutex() { static std::mutex m; return m; }
++
++}  // namespace
++
++std::vector<int> head_split_bounds(int rows, int parts) {
++    std::vector<int> b{0};
++    for (int i = 1; i < parts; ++i) b.push_back((int) ((int64_t) rows * i / parts / 64 * 64));
++    b.push_back(rows);
++    return b;
++}
++
++void head_split_set_devices(const std::vector<int>& d) { devices() = d; }
++const std::vector<int>& head_split_devices() { return devices(); }
++
++/// The weight slices on the other cards, shared by every user of one head.
++struct HeadSplit::Slices {
++    std::vector<std::pair<int, void*>> w;   // (device, rows)
++    ~Slices() {
++        for (auto& [dev, p] : w) { const OnDev on(dev); if (p) cudaFree(p); }
++        (void) cudaGetLastError();
++    }
++};
++
++HeadSplit::~HeadSplit() {
++    for (Peer& p : peers_) {
++        const OnDev on(p.dev);
++        if (p.stream) { (void) cudaStreamSynchronize(p.stream); (void) cudaStreamDestroy(p.stream); }
++        if (p.done) (void) cudaEventDestroy(p.done);
++        if (p.xq) cudaFree(p.xq);
++        if (p.xil) cudaFree(p.xil);
++        if (p.logits) cudaFree(p.logits);
++    }
++    if (home_ >= 0) {
++        const OnDev on(home_);
++        if (in_) (void) cudaEventDestroy(in_);
++        if (packed_) cudaFree(packed_);
++    }
++    (void) cudaGetLastError();
++}
++
++std::unique_ptr<HeadSplit> HeadSplit::make(const char* what, int type, const void* weights, int n_in, int n_out, int max_t) {
++    if (!wanted(what) || devices().size() < 2 || weights == nullptr || max_t < 1) return nullptr;
++    std::unique_ptr<HeadSplit> h(new HeadSplit());
++    h->type_ = type; h->n_in_ = n_in; h->n_out_ = n_out; h->max_t_ = max_t; h->weights_ = weights;
++    std::string why;
++    bool ok = false;
++    try {
++        ok = h->open(weights, why) && h->check(what, why);
++    } catch (const std::exception& e) {
++        why = e.what();
++    }
++    if (ok) return h;
++    (void) cudaGetLastError();
++    std::fprintf(stderr, "strata: STRATA_HEAD_SPLIT: the %s head stays on one card: %s\n", what, why.c_str());
++    return nullptr;
++}
++
++bool HeadSplit::open(const void* weights, std::string& why) {
++    using namespace strata::kernels;
++    if (cudaGetDevice(&home_) != cudaSuccess) { why = "no current card"; return false; }
++    if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) { why = "STRATA_PEER_NO_P2P is set"; return false; }
++    std::vector<int> others;
++    for (int d : devices()) if (d != home_ && std::find(others.begin(), others.end(), d) == others.end()) others.push_back(d);
++    if (others.empty()) { why = "the layer split has no other card"; return false; }
++    for (int d : others)
++        if (!peer_access(home_, d) || !peer_access(d, home_)) {
++            why = "cards " + std::to_string(home_) + " and " + std::to_string(d) + " cannot copy to each other directly";
++            return false;
++        }
++    const std::vector<int> b = head_split_bounds(n_out_, (int) others.size() + 1);
++    for (size_t i = 0; i + 1 < b.size(); ++i) if (b[i + 1] <= b[i]) { why = "too few rows"; return false; }
++    home_rows_ = b[1];
++    const size_t row_b = (size_t) native_mmvq_weight_bytes(type_, n_in_, 1);
++
++    {   // the slices: one copy per head, whoever asks first makes it
++        static std::map<const void*, std::weak_ptr<Slices>> registry;
++        const std::lock_guard<std::mutex> lock(registry_mutex());
++        slices_ = registry[weights].lock();
++        if (slices_ == nullptr) {
++            auto s = std::make_shared<Slices>();
++            for (size_t i = 0; i < others.size(); ++i) {
++                const size_t bytes = (size_t) (b[i + 2] - b[i + 1]) * row_b;
++                const OnDev on(others[i]);
++                void* p = nullptr;
++                if (cudaMalloc(&p, bytes) != cudaSuccess) { why = "not enough memory on card " + std::to_string(others[i]); return false; }
++                s->w.emplace_back(others[i], p);
++                ck(cudaMemcpyPeer(p, others[i], (const uint8_t*) weights + (size_t) b[i + 1] * row_b, home_, bytes), "copying a slice");
++            }
++            registry[weights] = s;
++            slices_ = s;
++        }
++    }
++
++    ck(cudaEventCreateWithFlags(&in_, cudaEventDisableTiming), "event");
++    ck(cudaMalloc((void**) &packed_, (size_t) max_t_ * (size_t) home_rows_ * sizeof(float)), "buffers");
++    peers_.resize(others.size());
++    for (size_t i = 0; i < others.size(); ++i) {
++        Peer& p = peers_[i];
++        p.dev = others[i];
++        p.begin = b[i + 1];
++        p.rows = b[i + 2] - b[i + 1];
++        p.weights = slices_->w[i].second;
++        const OnDev on(p.dev);
++        ck(cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking), "stream");
++        ck(cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming), "event");
++        ck(cudaMalloc(&p.xq, (size_t) native_q8_1_bytes(n_in_, max_t_)), "buffers");
++        ck(cudaMalloc(&p.xil, (size_t) native_q8_1_il_bytes(n_in_, std::max(4, max_t_))), "buffers");
++        ck(cudaMalloc((void**) &p.logits, (size_t) max_t_ * (size_t) p.rows * sizeof(float)), "buffers");
++    }
++    return true;
++}
++
++namespace {
++void rows_of(int type, const void* w, const void* xq, void* xil, float* y, int n_in, int n_out, int T, cudaStream_t s) {
++    using namespace strata::kernels;
++    if (xil != nullptr && T >= 2 && native_mmvq_il_supported(type, T, n_out)) {
++        native_q8_1_interleave(xq, xil, n_in, T, s);
++        native_mmvq_il(type, w, xq, xil, y, n_in, n_out, T, s);
++    } else {
++        native_mmvq(type, w, xq, y, n_in, n_out, T, s);
++    }
++}
++}  // namespace
++
++void HeadSplit::whole(const void* xq, void* xil, float* logits, int T, cudaStream_t cs) const {
++    rows_of(type_, weights_, xq, xil, logits, n_in_, n_out_, T, cs);
++}
++
++void HeadSplit::record(const void* xq, void* xil, float* logits, int T, cudaStream_t cs) {
++    if (T < 1 || T > max_t_) throw std::runtime_error("head split: window too large");
++    const size_t xq_bytes = (size_t) strata::kernels::native_q8_1_bytes(n_in_, T);
++    ck(cudaEventRecord(in_, cs), "start");
++    for (Peer& p : peers_) {
++        const OnDev on(p.dev);
++        ck(cudaStreamWaitEvent(p.stream, in_, 0), "start");
++        ck(cudaMemcpyAsync(p.xq, xq, xq_bytes, cudaMemcpyDeviceToDevice, p.stream), "sending the input");
++        rows_of(type_, p.weights, p.xq, p.xil, p.logits, n_in_, p.rows, T, p.stream);
++    }
++    // the owner's slice: one column goes straight into place; several share one read of the weights, so they are computed
++    // packed and then moved to their columns
++    rows_of(type_, weights_, xq, xil, T == 1 ? logits : packed_, n_in_, home_rows_, T, cs);
++    for (int t = 0; T > 1 && t < T; ++t)
++        ck(cudaMemcpyAsync(logits + (size_t) t * (size_t) n_out_, packed_ + (size_t) t * (size_t) home_rows_,
++                           (size_t) home_rows_ * sizeof(float), cudaMemcpyDeviceToDevice, cs), "placing the logits");
++    for (Peer& p : peers_) {
++        {
++            const OnDev on(p.dev);
++            for (int t = 0; t < T; ++t)
++                ck(cudaMemcpyAsync(logits + (size_t) t * (size_t) n_out_ + p.begin, p.logits + (size_t) t * (size_t) p.rows,
++                                   (size_t) p.rows * sizeof(float), cudaMemcpyDeviceToDevice, p.stream), "returning the logits");
++            ck(cudaEventRecord(p.done, p.stream), "end");
++        }
++        ck(cudaStreamWaitEvent(cs, p.done, 0), "end");
++    }
++}
++
++// The split head against the whole one, for 1 to 4 columns, through a captured graph as the engine runs it: every bit of every
++// logit must agree. The log line gives both times (the fastest of 5 launches each).
++bool HeadSplit::check(const char* what, std::string& why) {
++    using namespace strata::kernels;
++    const int T = std::min(max_t_, 4);
++    const size_t cells = (size_t) T * (size_t) n_out_;
++    struct Bufs {
++        std::vector<void*> p;
++        cudaStream_t cs = nullptr;
++        cudaGraphExec_t exec = nullptr;
++        ~Bufs() {
++            if (cs) (void) cudaStreamSynchronize(cs);
++            if (exec) (void) cudaGraphExecDestroy(exec);
++            for (void* q : p) cudaFree(q);
++            if (cs) (void) cudaStreamDestroy(cs);
++        }
++        void* get(size_t n) { void* q = nullptr; ck(cudaMalloc(&q, n), "check buffers"); p.push_back(q); return q; }
++    } m;
++    ck(cudaStreamCreateWithFlags(&m.cs, cudaStreamNonBlocking), "check stream");
++    float* const x = (float*) m.get((size_t) T * (size_t) n_in_ * sizeof(float));
++    void* const xq = m.get((size_t) native_q8_1_bytes(n_in_, T));
++    void* const xil = m.get((size_t) native_q8_1_il_bytes(n_in_, std::max(4, T)));
++    float* const y = (float*) m.get(cells * sizeof(float));
++    std::vector<float> hx((size_t) T * (size_t) n_in_), one(cells), two(cells);
++    uint32_t r = 2463534242u;   // xorshift: a fixed input, the same at every start
++    for (float& v : hx) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; v = (float) ((int32_t) r) / 2147483648.0f; }
++    ck(cudaMemcpy(x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "check input");
++    std::string times;
++    for (int n = 1; n <= T; ++n) {
++        native_quantize_q8_1(x, xq, n_in_, n, m.cs);
++        ck(cudaStreamSynchronize(m.cs), "check");
++        double ms[2] = {1e9, 1e9};
++        for (int side = 0; side < 2; ++side) {
++            ck(cudaMemset(y, 0xff, cells * sizeof(float)), "check");
++            ck(cudaStreamBeginCapture(m.cs, cudaStreamCaptureModeThreadLocal), "check capture");
++            std::string failed;
++            try {
++                if (side == 0) whole(xq, xil, y, n, m.cs); else record(xq, xil, y, n, m.cs);
++            } catch (const std::exception& e) { failed = e.what(); }
++            cudaGraph_t g = nullptr;
++            const cudaError_t ce = cudaStreamEndCapture(m.cs, &g);
++            const cudaError_t ie = failed.empty() && ce == cudaSuccess ? cudaGraphInstantiate(&m.exec, g, 0) : ce;
++            if (g) (void) cudaGraphDestroy(g);
++            if (!failed.empty()) { why = failed; return false; }
++            ck(ie, "check capture");
++            for (int k = 0; k < 6; ++k) {
++                const auto t0 = std::chrono::steady_clock::now();
++                ck(cudaGraphLaunch(m.exec, m.cs), "check launch");
++                ck(cudaStreamSynchronize(m.cs), "check launch");
++                const double d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++                if (k > 0) ms[side] = std::min(ms[side], d);
++            }
++            ck(cudaGraphExecDestroy(m.exec), "check");
++            m.exec = nullptr;
++            std::vector<float>& out = side == 0 ? one : two;
++            ck(cudaMemcpy(out.data(), y, (size_t) n * (size_t) n_out_ * sizeof(float), cudaMemcpyDeviceToHost), "check output");
++        }
++        if (std::memcmp(one.data(), two.data(), (size_t) n * (size_t) n_out_ * sizeof(float)) != 0) {
++            why = "its logits differ from the whole head's (" + std::to_string(n) + " columns)";
++            return false;
++        }
++        char b[64];
++        std::snprintf(b, sizeof b, "%s%d: %.2f -> %.2f", n > 1 ? ", " : "", n, ms[0], ms[1]);
++        times += b;
++    }
++    std::fprintf(stderr, "strata: STRATA_HEAD_SPLIT: the %s head (%d rows) on %zu cards, logits identical; ms by columns %s\n", what,
++                 n_out_, peers_.size() + 1, times.c_str());
++    return true;
++}
++
++}  // namespace strata::core
++#endif
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 6f737a581..24508370c 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -1293,6 +1293,12 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
+                              "drafting runs over the full head. Install a subset (tools/draft_vocab.py) to use it\n");
+     }
+     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++    if (head_split_ == nullptr)
++        head_split_ = HeadSplit::make("draft", dhead_ != nullptr ? dhead_type_ : head_->type(),
++                                      dhead_ != nullptr ? (const void*) dhead_ : head_->weights(), (int) g_->n_embd,
++                                      (int) (dhead_ != nullptr ? n_dvocab_ : n_vocab_), strata::kernels::kFusedGrMaxT);
++#endif
+     return true;
+ }
+ 
+@@ -1834,6 +1840,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
+         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+         const bool sub = dhead_ != nullptr;
+         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++        if (head_split_ != nullptr && T <= head_split_->max_t()) head_split_->record(xq_, nullptr, head_logits_, T, cs);
++        else
++#endif
+         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                     (int) nv, T, cs);
+         g_mp.stamp(14, cs);
+@@ -3021,6 +3031,10 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
+         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+         const bool sub = dhead_ != nullptr;
+         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++        if (head_split_ != nullptr && T <= head_split_->max_t()) head_split_->record(xq_, nullptr, head_logits_, T, cs);
++        else
++#endif
+         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                     (int) nv, T, cs);
+         if (argmax_rows_wanted()) {
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index dc3911ec4..22ff2dba9 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -1131,6 +1131,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+     hits_ = hits;
+     head_ = head;
+     max_t_ = max_t;
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++    if (head_split_ == nullptr && head != nullptr && head->loaded() && !head->on_host() && !head->is_split())
++        head_split_ = HeadSplit::make("main", head->type(), head->weights(), (int) g.n_embd,
++                                      (int) (head->weight_bytes() / head->row_bytes()), strata::kernels::kFusedGrMaxT);
++#endif
+     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
+     sampling_.temperature = 0.0f;
+ #if defined(STRATA_GPU_METAL)
+@@ -1173,6 +1178,36 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         return false;
+     }
+     if (le_ < 0) le_ = g.n_layers;
++#if defined(STRATA_HAVE_DENSE_SPLIT)
++    if (dense_split_ == nullptr && DenseSplit::asked() && lb_ >= 0 && lb_ < le_ && le_ <= g.n_layers) {
++        std::vector<DenseSplit::Group> gs;
++        bool all = true;
++        auto add = [&](const LayerView& v, int kind, int64_t n_in, std::initializer_list<std::pair<const char*, int64_t>> ms) {
++            DenseSplit::Group gr;
++            gr.kind = kind; gr.n_in = (int) n_in;
++            for (const auto& m : ms) {
++                const WeightRef* w = v.get(m.first);
++                if (w == nullptr || w->native_data == nullptr) { all = false; return; }
++                gr.mats.push_back({w->native_type, w->native_data, (int) m.second});
++            }
++            gs.push_back(std::move(gr));
++        };
++        for (int64_t l = lb_; l < le_; ++l) {
++            const LayerView v(wt, l);
++            if (!is_qsa_layer(g, l)) {
++                add(v, 0, g.n_embd, {{"attn_qkv.weight", g.ssm_conv_channels}, {"attn_gate.weight", g.ssm_value_dim}});
++                if (DenseSplit::asked_out()) add(v, 2, g.ssm_value_dim, {{"ssm_out.weight", g.n_embd}});
++            } else {
++                add(v, 1, g.n_embd, {{"attn_q.weight", g.n_head * 2 * g.head_dim}, {"attn_k.weight", g.n_head_kv * g.head_dim},
++                                     {"attn_v.weight", g.n_head_kv * g.head_dim}});
++                if (DenseSplit::asked_out()) add(v, 3, g.n_head * g.head_dim, {{"attn_output.weight", g.n_embd}});
++            }
++        }
++        const std::string name = "layers " + std::to_string(lb_) + "-" + std::to_string(le_ - 1) + " (CUDA" + std::to_string(device_) + ")";
++        if (all) dense_split_ = DenseSplit::make(std::move(gs), max_t, name);
++        else std::fprintf(stderr, "strata: STRATA_DENSE_SPLIT: %s stay on one card: a matrix is not served natively\n", name.c_str());
++    }
++#endif
+     if (lb_ < 0 || lb_ >= le_ || le_ > g.n_layers || (lb_ > 0 && hand_in_ == nullptr) ||
+         (le_ < g.n_layers && hand_out_ == nullptr)) {
+         err = "verify: the stage's layer range or its hand-off buffers are wrong";
+@@ -2332,6 +2367,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);
+             }
+         };
++        // STRATA_DENSE_SPLIT: the group of matrices that starts with `w` is computed by all cards (record_split writes every output)
++#if defined(STRATA_HAVE_DENSE_SPLIT)
++#ifdef STRATA_WITH_LOOP
++        const bool split_ok = dense_split_ != nullptr && !br && !loop_on && (!batch_rec_ || DenseSplit::batch_on());
++#else
++        const bool split_ok = dense_split_ != nullptr && !br && (!batch_rec_ || DenseSplit::batch_on());
++#endif
++        auto divided = [&](const WeightRef* w) { return split_ok && dense_split_->takes(w->native_data, n); };
++        auto record_split = [&](const WeightRef* w, std::initializer_list<float*> out) {
++            dense_split_->record(w->native_data, xq_, g_mmvq_il() ? xil_ : nullptr, il_ready, out.begin(), n, cs);
++        };
++#else
++        auto divided = [](const WeightRef*) { return false; };
++        auto record_split = [](const WeightRef*, std::initializer_list<float*>) {};
++#endif
+         try {
+             if (!is_qsa_layer(g, l)) {
+                 // ======================= GDN =======================
+@@ -2349,6 +2399,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #else
+                 const int64_t gi = gdn_idx[(size_t) l];
+ #endif
++                const bool in_split = divided(wqkv);   // q/k/v and the gate projection on all cards
+                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
+@@ -2360,7 +2411,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
+                                                   loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
+                 const bool gdn_sidem = sidem && !has_gdn_l;
+-                const bool gdn_side_proj = side_proj && !has_gdn_l;
++                const bool gdn_side_proj = side_proj && !has_gdn_l && !in_split;
+                 const bool gdn_br = br && !has_gdn_l;
+                 const bool use_mk = !has_gdn_l && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
+                                     next_ == nullptr && !gdn_br && !gdn_sidem && !gdn_side_proj && !batch_rec_ && !self_commit &&
+@@ -2398,10 +2449,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
+                 }
+                 if (!q8_attn) quant_in(xm, (int) N);
++                if (in_split) record_split(wqkv, {qkv + (size_t) tb * C, z_ + (size_t) tb * ZV});
+ #ifdef STRATA_WITH_LOOP
+                 if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+ #else
+-                if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
++                if (side_proj && !in_split) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+ #endif
+                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
+                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
+@@ -2440,10 +2492,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #endif
+                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
+ #ifdef STRATA_WITH_LOOP
+-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
++                if (!gdn_side_proj && !in_split) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
+ #else
+-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
++                if (!side_proj && !in_split) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+ #endif
+                 stamp(l, 2, grp);
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+@@ -2515,16 +2567,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                              n, cs);
+                 stamp(l, 4, grp);
+ #ifdef STRATA_WITH_LOOP
+-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
++                if (!gdn_side_proj && !in_split) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+ #else
+-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
++                if (!side_proj && !in_split) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+ #endif
+                 stamp(l, 5, grp);
+ #ifdef STRATA_WITH_LOOP
+                 if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+ #else
+-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
++                if (side_proj && !in_split && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+ #endif
+                     err = "verify: the gate projection's branch could not join";
+                     return false;
+@@ -2639,7 +2691,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
+                 if (!g_qfuse() || (batch_rec_ && !gdn_q_done)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                 else il_ready = false;
+-                mm(wout, bo_ + tb * N, (int) ZV, (int) N);
++                if (divided(wout)) record_split(wout, {bo_ + tb * N});
++                else mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+ #ifdef STRATA_WITH_LOOP
+                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+ #endif
+@@ -2698,6 +2751,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     const char* e = std::getenv("STRATA_DF_QB_Q4");
+                     return e == nullptr || std::atoi(e) != 0;
+                 }();
++                const bool in_split = divided(wq);   // q, k and v on all cards
+                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
+                 if (!q8_attn) quant_in(xm, (int) N);
+                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
+@@ -2971,7 +3025,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 const bool q_il = side_proj && g_mmvq_il() &&
+                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
+                 auto q_chain = [&](cudaStream_t ns) -> bool {
+-                    if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
++                    if (in_split) {}   // done on cs before the fork
++                    else if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                     else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
+                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
+                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+@@ -3020,8 +3075,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     note_prio_tail(side_, 1);
+                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
+                 }
++                if (in_split)
++                    record_split(wq, {qfull_ + tb * NH * 2 * HD, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD});
+                 if (side_proj) {   // the queries beside the keys and values (fork b063c13)
+-                    if (q_il && !il_ready && n >= 2) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
++                    if (q_il && !in_split && !il_ready && n >= 2) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
+                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
+                         il_ready = true;
+                     }
+@@ -3030,8 +3087,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 }
+                 if (!sidem) idx_key(cs);
+                 stamp(l, 7, grp);
+-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
++                if (!in_split) mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
++                if (!in_split) mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+ #ifdef STRATA_WITH_LOOP
+                 if (has_qsa_l) {
+                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
+@@ -3359,7 +3416,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 }
+                 stamp(l, 14, grp);
+                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+-                mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
++                if (divided(wo)) record_split(wo, {bo_ + tb * N});
++                else mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+ #ifdef STRATA_WITH_LOOP
+                 if (has_qsa_l)
+                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
+@@ -4187,6 +4245,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
+                                                  ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
+                                                  : nullptr;
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++                    if (head_split_ != nullptr && HT <= head_split_->max_t()) {
++                        head_split_->record(xq_ + xq_off, g_mmvq_il() ? xil_ : nullptr, hl, HT, cs);
++                    } else
++#endif
+                     if (head_->is_split() && T <= head_->max_split_t()) {
+                         head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
+                                                 nf_dst, cs);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 9f06c01b5..da0cc82d9 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,3 +1,4 @@
++#include "strata/core/head_split.hpp"
+ #include "strata/core/logit_bias.hpp"
+ #include "strata/core/tap_plan.hpp"
+ #include "../comm/split_dflash2.hpp"
+@@ -7322,6 +7323,13 @@ int main(int argc, char** argv) {
+         }
+     }
+     GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++    if (last_st != nullptr) {   // STRATA_HEAD_SPLIT (opt-in): the cards that may compute a share of an output head
++        std::vector<int> cards{0};
++        for (const auto& st : stages) cards.push_back(st->dev);
++        strata::core::head_split_set_devices(cards);
++    }
++#endif
+     // 0.1.44: the drafter on the FIRST stage's card, for a two-stage pipelined decode.  Its chain then runs while that card is idle
+     // (stage 0 has finished the window the chain follows), not beside the last stage's window on the last card, where the two
+     // streams share the card and each takes ~2x as long (stage-1 window 11 -> 25 ms, chain 7 -> 21 ms, 2x R9700).  The chain's
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index d59e79538..795c696ca 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -6761,6 +6761,117 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_DENSE_SPLIT",
++   "backends": [
++    "cuda"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/core/dense_split.cu",
++     "line": 90,
++     "backend": "cuda",
++     "fn": "getenv"
++    },
++    {
++     "file": "engine/src/core/dense_split.cu",
++     "line": 94,
++     "backend": "cuda",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "string",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/MULTI_GPU.md:207"
++   ],
++   "first_commit": "",
++   "first_date": "",
++   "since": "",
++   "last_commit": "",
++   "last_date": "",
++   "status": "opt-in",
++   "owner": "core/dense_split",
++   "note": "the layers' large matrices computed on every card of a layer split: in or all (bits checked at start)",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_DENSE_SPLIT_BATCH",
++   "backends": [
++    "cuda"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/core/dense_split.cu",
++     "line": 98,
++     "backend": "cuda",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "string",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/MULTI_GPU.md:207"
++   ],
++   "first_commit": "",
++   "first_date": "",
++   "since": "",
++   "last_commit": "",
++   "last_date": "",
++   "status": "opt-in",
++   "owner": "core/dense_split",
++   "note": "0: STRATA_DENSE_SPLIT only for the windows of one request",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_DENSE_SPLIT_VIA",
++   "backends": [
++    "cuda"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/core/dense_split.cu",
++     "line": 305,
++     "backend": "cuda",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "string",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/MULTI_GPU.md:207"
++   ],
++   "first_commit": "",
++   "first_date": "",
++   "since": "",
++   "last_commit": "",
++   "last_date": "",
++   "status": "opt-in",
++   "owner": "core/dense_split",
++   "note": "force how STRATA_DENSE_SPLIT's rows come back: copy or direct (default: the faster, timed at start)",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_DENSE_WIDE_MIN_N",
+    "backends": [
+@@ -18213,6 +18324,41 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_HEAD_SPLIT",
++   "backends": [
++    "cuda"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/core/head_split.cpp",
++     "line": 30,
++     "backend": "cuda",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "string",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/MULTI_GPU.md:207"
++   ],
++   "first_commit": "",
++   "first_date": "",
++   "since": "",
++   "last_commit": "",
++   "last_date": "",
++   "status": "opt-in",
++   "owner": "core/head_split",
++   "note": "output heads computed on every card of a layer split: main, draft or all (bits checked at start)",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_HEAD_WIDE2",
+    "backends": [

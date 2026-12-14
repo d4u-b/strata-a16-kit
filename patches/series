@@ -1,0 +1,7 @@
+# The A16 changes to Strata, in the order they are applied on the pinned upstream commit.
+# One patch per line.  A line that ends with "optional" is applied only when asked for:
+#   ./kit source apply --with qwen4-iq3-kernel
+# An a16 patch that does not apply stops the build.  What each patch does and what it gained: patches/README.md
+a16/0001-head-and-matrix-split.patch
+a16/0002-expert-split-and-commit-overlap.patch
+optional/qwen4-iq3-kernel.diff   optional

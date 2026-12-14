@@ -1,0 +1,268 @@
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index ceb01d169..0e094d8e0 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -1997,6 +1997,39 @@ __device__ __forceinline__ void row_dot_80_sub16(const uint8_t* row, const block
+     }
+ }
+ 
++// 16-lane sub-warp row dot for K = nb * ipb == 16 (the n_ff 512 down rows: the qk 256 / ipb 8 formats - IQ1_S, IQ1_M,
++// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q2_K, Q3_K - and qk 64 / ipb 2, NVFP4 and Q2_0): 2 rows per warp
++// (16 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
++// STRATA_DOWN_SUB16=1 only (opt-in, default off; the env is read host-side and picked as a template flag, so no launch
++// of another card changes).
++// Bitwise row_dot_multi's tree at K = 16: its lane L < 16 makes one call (k = L; k = L + 32 is past the end), and its
++// lanes 16-31 hold +0, so warp_sum's first step (o = 16) is the fadd of that +0 - the __fadd_rn below, which also
++// covers -0 + 0 = +0.  The steps o = 8, 4, 2, 1 never cross bit 4, so each packed half reduces on its own and the xor
++// mask stays warp-wide (the n / EXACT_N branch is warp-uniform), as in row_dot_20_sub16 / row_dot_80_sub16.
++template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
++__device__ __forceinline__ void row_dot_16_sub16(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
++                                                 int t, float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
++    using F = Fmt<TY>;
++    using S = Split<TY>;
++#pragma unroll
++    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
++    {   // the one call lane t of row_dot_multi makes: k = t, kbx = t / ipb, iqs = step * (t % ipb)
++        const int kbx = t / F::ipb, iqs = F::step * (t % F::ipb);
++        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
++#pragma unroll
++        for (int c = 0; c < NC; ++c)
++            if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
++    }
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        if (EXACT_N || c < n) {
++            s[c] = __fadd_rn(s[c], 0.0f);   // warp_sum's o = 16 step: the +0 the idle lanes 16-31 hold
++#pragma unroll
++            for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
++        }
++    }
++}
++
+ // 8-lane sub-warp row dot for K = nb * ipb == 160 (the APR trellis gate/up types at n_embd 2560): 4 rows per warp (32 per
+ // 256-thread block).  Bitwise row_dot_multi's tree: its lane L sums the calls k = L, L + 32, ... L + 128 in that order, then
+ // warp_sum adds lane + 16, then + 8, then 4, 2, 1.  Here lane t of 8 keeps the four sums of the lanes t, t + 8, t + 16 and
+@@ -2657,8 +2690,9 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
+     else row_dot_40_sub8<TD, NC, EXACT_N, STAGE_GRID>(row, x, off, n, t, s, s_grid);
+ }
+ 
+-// native_down_kernel with the entries taken GRP_NC at a time
+-template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false>
++// native_down_kernel with the entries taken GRP_NC at a time.  SUB16_DOWN (STRATA_DOWN_SUB16=1, opt-in, default off):
++// the n_ff 512 staged rows on 16 lanes, 2 rows per warp; a template flag, so no launch of another card changes.
++template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false, bool SUB16_DOWN = false>
+ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                 const int32_t* __restrict__ grp_start,
+                                                                 const int32_t* __restrict__ n_groups,
+@@ -2859,6 +2893,62 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
+                 }
+             }
+ #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
++        } else if constexpr (SUB16_DOWN && !SUB_DOWN && strata::core::kCompiledGeometry.n_ff == 512) {
++            // STRATA_DOWN_SUB16=1 (opt-in, default off): 16 lanes a row, 2 rows per warp - 16 rows per 256-thread
++            // block, so the launcher's d_rows is 16 (as the TD == 42 form above).  The staged activations, the group
++            // stride and the scales are the staged branch below's; the sums are row_dot_16_sub16's, bitwise
++            // row_dot_multi's (K = 16: one call a lane, then warp_sum's o = 16 step's + 0).
++            if (hb == 16) {
++                constexpr int NC4 = GRP_NC;
++                const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
++                const int r16 = blockIdx.x * 16 + (threadIdx.x >> 4);
++                const int t16 = threadIdx.x & 15;
++                const bool valid16 = (r16 < L.n_embd);
++                const size_t w_off16 = L.down_off + (size_t) (valid16 ? r16 : 0) * L.d_row;
++                const uint8_t* wr16 = blob + w_off16;
++                for (int e = e0; e < e1; e += NC4) {
++                    const int n = min(NC4, e1 - e);
++                    const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
++                    const int words = n * (16 * 9);
++                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
++                    for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
++                    iq_sync_lds();
++                    if (valid16) {
++                        if (n == 1) {
++                            const int off1[1] = { 0 };
++                            float s1[1];
++                            row_dot_16_sub16<TD, 1, true, STAGE_TQ>(wr16, s_hq, off1, 1, t16, s1, s_grid);
++                            if (t16 == 0) out[(size_t) ent_dst[e] * L.n_embd + r16] = s1[0] * sd;
++                        } else if (n == 2) {
++                            const int off2[2] = { 0, 16 };
++                            float s2[2];
++                            row_dot_16_sub16<TD, 2, true, STAGE_TQ>(wr16, s_hq, off2, 2, t16, s2, s_grid);
++                            if (t16 < 2) out[(size_t) ent_dst[e + t16] * L.n_embd + r16] = s2[t16] * sd;
++                        } else {
++                            int off4[NC4];
++#pragma unroll
++                            for (int c = 0; c < NC4; ++c) off4[c] = min(c, n - 1) * 16;
++                            float s4[NC4];
++                            row_dot_16_sub16<TD, NC4, false, STAGE_TQ>(wr16, s_hq, off4, n, t16, s4, s_grid);
++#pragma unroll
++                            for (int c = 0; c < NC4; ++c)
++                                if (c < n && t16 == c) out[(size_t) ent_dst[e + c] * L.n_embd + r16] = s4[c] * sd;
++                        }
++                    }
++                }
++            } else if (valid_r) {   // not reached: down_sub16_ok only picks this form at L.n_ff == 512 (hb == 16)
++                for (int e = e0; e < e1; e += GRP_NC) {
++                    const int n = min(GRP_NC, e1 - e);
++                    int off[GRP_NC];
++#pragma unroll
++                    for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
++                    float s[GRP_NC];
++                    row_dot_multi<TD, GRP_NC, false, STAGE_TQ>(wr, hq, off, n, nb, lane, s, s_grid);
++#pragma unroll
++                    for (int c = 0; c < GRP_NC; ++c)
++                        if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c] * sd;
++                }
++            }
+         } else if constexpr (!SUB_DOWN && strata::core::kCompiledGeometry.n_ff == 512) {
+             if (hb == 16) {
+                 constexpr int NC4 = GRP_NC;
+@@ -3998,6 +4088,23 @@ bool env_on(const char* name) {
+ // STRATA_OLD_IQ_MMVQ=1 keeps the per-column kernels (bitwise equal to the new ones; kept for A/B timing)
+ bool g_old_kernels = env_on("STRATA_OLD_IQ_MMVQ");
+ bool g_no_sub16_gu = env_on("STRATA_NO_SUB16_GU");
++// STRATA_DOWN_SUB16=1 (opt-in, default off): the n_ff 512 down rows (K = 16 items) on 16 lanes, 2 rows per warp instead
++// of one row per 32-lane warp - native_down_multi_kernel's staged branch then takes 16 rows per 256-thread block (the
++// launcher's d_rows 16, as the TD == 42 form) and the sums are row_dot_16_sub16's, bitwise row_dot_multi's.  The staged
++// branch is the SUB_DOWN false one, which launch_down only takes with STRATA_NO_SUB16_GU=1, so this switch is read
++// together with it (and with the split form: STRATA_OLD_IQ_MMVQ off, the type not split_off - gu_split is that test,
++// and the trellis types never reach this branch at all).
++bool down_sub16_on() {
++    static const int env = [] { const char* v = std::getenv("STRATA_DOWN_SUB16"); return v == nullptr || v[0] == '\0' ? -1 : (v[0] != '0' ? 1 : 0); }();
++    return env == 1;
++}
++// The launcher's d_rows and launch_down's instantiation both ask this, so the grid and the kernel agree on 16 rows a
++// block: the compiled shape is n_ff 512, this layout's row is K = 16 calls, and the type is a split one (gu_split, so
++// the old / trellis / split-off forms keep their own rows).
++bool down_sub16_ok(const NativeExpertLayout& L) {
++    return down_sub16_on() && !g_old_kernels && g_no_sub16_gu && gu_split(L.d_type) &&
++           strata::core::kCompiledGeometry.n_ff == 512 && L.n_ff == 512 && gu_calls(L.d_type, L.n_ff) == 16;
++}
+ // STRATA_IQ_STAGE_GRID=0 disables staging 64-bit i-quant codebook tables into shared memory
+ bool g_stage_grid = [] {
+     const char* v = std::getenv("STRATA_IQ_STAGE_GRID");
+@@ -4937,7 +5044,10 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
+         }
+         else native_down_multi_kernel<TD, true, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     }
+-    else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++    else if (g_no_sub16_gu) {   // the staged rows; STRATA_DOWN_SUB16=1 takes them 16 lanes a row (16 rows a block, the grid from d_rows 16)
++        if (down_sub16_ok(L)) native_down_multi_kernel<TD, false, false, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++        else native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++    }
+     else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+ }
+ // ---------------------------------------------------------------- STRATA_DOWN_WS: the decode down projection, staged
+@@ -6940,6 +7050,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
+ // STRATA_GU_NT512: native_gu_fused_kernel and native_down_lds_kernel with 16 warps a block (512 threads) for the K-quant / Q8_0 experts of an n_embd 2048 model (Qwen4-35B-A3B's Unsloth GGUFs):
+ // the same per-row arithmetic, so the logits are bit-identical; 1 = on, 0 = off, unset = on for compute capability 12.0 and 8.9 (decode, interleaved A/B, 5 pairs each, 5/5 faster: RTX 5090 UD-Q4_K_XL +4.6 %,
+ // UD-Q6_K_XL +8.4 %; RTX 4090 +1.9 % / +6.1 %), off elsewhere (the other cards are not measured).  Decided per card (the card the calling thread is on).
++// 1 = on for any card, whatever its compute capability.  The gate-up also takes the IQ3 packs (gu_type 18 / 21) of an n_embd 2048
++// model; the down side stays the K-quant / Q8_0 types only.
+ bool gu_nt512() {
+     static const int env = [] { const char* v = std::getenv("STRATA_GU_NT512"); return v == nullptr || v[0] == '\0' ? -1 : (v[0] != '0' ? 1 : 0); }();
+     if (env >= 0) return env == 1;
+@@ -6983,7 +7095,10 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
+     block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
+     using F = Fmt<TG>;
+     constexpr bool kHasGrid = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
+-    static_assert(NT == 256 || (NT == 512 && !kHasGrid && TG != 40), "native_gu_fused_kernel: NT = 512 is for the K-quant and Q8_0 formats");
++    // NT = 512 (STRATA_GU_NT512): the same rows over 16 warps, bit-identical.  Now also the IQ grid formats (TG 18 / 21,
++    // dispatched at n_embd 2048 below): their codebook staging is nthreads-strided (as the IQ2 forms already were), so
++    // 512 threads fill it.  TG == 40 keeps 256 (its sub16 / 64-item forms are NT == 256 only).
++    static_assert(NT == 256 || (NT == 512 && TG != 40), "native_gu_fused_kernel: NT = 512 is for the K-quant, Q8_0 and IQ grid formats");
+     constexpr int kWarps = NT / 32, kPasses = 32 / kWarps;
+     // Split-bank u32 grid (IQ2_XXS=512, IQ2_XS=1024, IQ2_S=2048); IQ3_XXS=512, IQ3_S=1024 with staged sign masks.
+     constexpr int kGridN = kHasGrid ? (TG == 22 ? 2048 : (TG == 17 || TG == 21) ? 1024 : 512) : 1;
+@@ -7003,12 +7118,17 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
+     } else if constexpr (TG == 22) {
+         stage_iq2_split<1024>(sgrid, iq2s_grid, tid, 256);
+     } else if constexpr (TG == 18) {
+-        sgrid[tid] = iq3xxs_grid[tid];
+-        stage_iq3xxs_masks(sgrid, tid, 256);
++        // nthreads-strided (iq3xxs_grid has 256 words): at NT = 512 the threads past 255 stay idle instead of reading
++        // past the table and racing stage_iq3xxs_masks' words at +256 / +384.  NT = 256: one write a thread, as before.
++        for (int i = tid; i < 256; i += NT) sgrid[i] = iq3xxs_grid[i];
++        stage_iq3xxs_masks(sgrid, tid, NT);
+     } else if constexpr (TG == 21) {
+-        for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i];
+-        sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
+-        sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
++        // the same for IQ3_S: 512 codebook words, then the two 256-word sign-mask tables at +512 / +768 (kGridN 1024).
++        // NT = 256 is what it was (the first loop twice, the other two once a thread); NT = 512 covers every word once
++        // - 768 + tid reached 1279, past the table, and nib_mask(tid) for tid >= 256 is not that table's mask.
++        for (int i = tid; i < 512; i += NT) sgrid[i] = iq3s_grid[i];
++        for (int i = tid; i < 256; i += NT) sgrid[512 + i] = (uint32_t) nib_mask((uint32_t) i);
++        for (int i = tid; i < 256; i += NT) sgrid[768 + i] = (uint32_t) nib_mask((uint32_t) i >> 4);
+     }
+     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+     const float s_gate = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 0) : 1.0f;
+@@ -7808,7 +7928,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+ #ifdef STRATA_Q6K_EXPERTS
+                                                                 || L.gu_type == 14
+ #endif
+-                                                                );   // K-quant / Q8_0 gate-up of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
++                                                                || L.gu_type == 18 || L.gu_type == 21
++                                                                );   // K-quant / Q8_0 / IQ3 gate-up of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
+ #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+         if (w64_tc_hot_gu) {
+ #define STRATA_GU_FUSED_PDL_512_COLD(T) launch_pdl(native_gu_fused_kernel<T, 512, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
+@@ -7833,6 +7954,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+ #ifdef STRATA_Q6K_EXPERTS
+                 case 14: STRATA_GU_FUSED_PDL_512(14); break;
+ #endif
++                case 18: STRATA_GU_FUSED_PDL_512(18); break;   // IQ3_XXS: the same 64 rows over 16 warps (codebook staged strided above)
++                case 21: STRATA_GU_FUSED_PDL_512(21); break;   // IQ3_S
+                 default: break;
+             }
+         } else if (strata::core::rdna23_active()) {
+@@ -7993,7 +8116,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     }
+     if (g_exp_phase == 1) return;
+     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
+-    const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
++    // STRATA_DOWN_SUB16=1 (opt-in, default off): 16 rows a block for the n_ff 512 staged down rows - launch_down takes
++    // the SUB16_DOWN form on the same predicate (down_sub16_ok), so the grid and the row mapping agree.
++    const int d_rows = down_sub16_ok(L) ? 16 : ((!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8);
+     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
+     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
+ #if STRATA_DOWN_WS_BUILT
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index dac0931f0..9c690663f 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -9126,6 +9126,34 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_DOWN_SUB16",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cuda/iq_kernels.cu",
++     "line": 4098,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "research",
++   "owner": "kernels/cuda",
++   "note": "sub-warp rows for the down projection (16 rows a group); read only with STRATA_NO_SUB16_GU=1; not measured",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_DOWN_WS",
+    "backends": [

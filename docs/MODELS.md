@@ -1,0 +1,95 @@
+# Models
+
+The engine does not load a GGUF file as it is published. Strata converts it first. The kit runs that conversion
+with Strata's own tools, from the release that will serve the model, and writes down every step in a recipe.
+
+## The sequence for a Qwen4 GGUF build
+
+This is what Strata's own setup does for an ISTA-DASLab GSQ-RCO build (read from `terminal/setup.py` and
+`strata_control/qwen4_family.py` of Strata 0.2.30), and what the recipe `qwen4-35b-a3b-gsq-rco-iq3_xxs` does:
+
+| Step | Tool | From | Makes | Size |
+|---|---|---|---|---|
+| trunk | `tools/qwen4_split_gguf.py --gguf <shard 1> --out <trunk40.gguf>` | shard 1 | a view of the 40 model blocks, byte for byte | 15.1 GB |
+| pack | `tools/iq_pack.py --gguf <trunk40.gguf> --out <pack> --compat-bf16` | the trunk | index, dense tensors, tokenizer, chat template | 1.8 GB |
+| drafter | `tools/qwen4_mtp_rt.py --gguf <shard 1> --out <mtp-rt-blk40> --experts native` | shard 1 (block 40 is the draft layer) | the draft layer's runtime, plus `draft_vocab.bin` from `terminal/data` | 0.6 GB |
+| profile | `qwen4_family.write_uniform_profile` | nothing | the uniform expert profile, 81,944 bytes | |
+
+Used as they are, with no conversion: the n-gram table (`Qwen4-35B-A3B-ngram-BF16.gguf`, 41 GB, `--ple-gguf`) and
+the picture file (`mmproj-…-BF16.gguf`, `strata-vision` reads it).
+
+All steps run on the processor, with numpy only. No card and no network are needed.
+
+Other models have other sequences. Qwen3.8-Flash-Next is `iq_pack.py` on shard 1, `tools/mtp_rt.py` for its
+drafter, and its own picture file. Read upstream's setup for the model you add, do not guess: search `setup.py` for
+the tool names.
+
+## Stamps: when a file must be made again
+
+Strata writes a stamp beside every prepared file: `.strata-prepared.json` in a folder, `<file>.prepared.json` beside
+a file. It holds the tool, the tool's output version and what the file was made from. The kit writes the same
+stamps, with Strata's own function, and asks Strata's own function whether a file is still good.
+
+`./kit model check <name>` prints one line per file:
+
+- `missing`: not made yet.
+- `current`: made by a tool version this release accepts, from the source file that is here.
+- `old`: this release needs a newer output of that tool. Upstream raised `REQUIRED` in `prepared_files.py`.
+- `made from another source file`: the GGUF was replaced since.
+- `there, without a stamp`: someone made it by hand. The kit takes it as it is.
+
+`./kit model prepare <name>` runs the steps that are missing or old, and every step that reads a file it just
+made again. Before it runs anything it reads each source file and compares its SHA-256 with the recipe (41 GB take
+a few minutes; a right checksum is remembered, so this happens once per file). A step writes to a `.kit-part` name
+and is moved in place only when the tool ended well, so a stopped run never leaves half a file in place of a good
+one.
+
+## Where files go
+
+```
+<KIT_MODELS>/                      what you downloaded. Mounted read-only. The kit never writes here.
+<KIT_DATA>/prepared/<model>/       trunk40.gguf, mtp-rt-blk40/
+<KIT_DATA>/packs/<model>/          the pack
+<KIT_DATA>/profiles/               the uniform profile, and the measured one the engine saves while it runs
+<KIT_DATA>/configs/<instance>.json the run config          <instance>.kit.json  release, cards, restart
+<KIT_DATA>/logs/                   server and engine logs
+<KIT_DATA>/rounds/                 measurement rounds
+```
+
+The prepared files do not depend on the A16 patches. They depend on the Strata version of the tools. Two releases
+of the same Strata version share them.
+
+## A new model
+
+1. Download the files on the laptop and carry them to `<KIT_MODELS>/<folder>` on the server.
+2. Copy the nearest recipe in `models/` to a new name. Set `geometry` (which engine), the `sources` (leave `bytes`
+   and `sha256` out if you do not have them), the `prepare` steps as upstream's setup runs them, and the `config`.
+3. `./kit model lock <name>` reads the files that are there and writes their sizes and checksums into the recipe.
+   Compare them with the publisher's page. Commit the recipe.
+4. `./kit model prepare <name> --dry-run` prints the steps. Without `--dry-run` it runs them.
+5. `./kit model config <name> --instance <instance>` writes the config. Edit it as you like: the kit does not
+   write over it again without `--force`.
+6. `./kit serve start <instance>`.
+
+A model of a new shape needs a new engine: add the shape to `geometries` in `kit.json` (the name is what Strata's
+CMake takes as `STRATA_GEOMETRY`) and run `./kit build --geometry <shape>`.
+
+## The recipe's config and the A16 switches
+
+The config in the Qwen4 recipe is the setting that was fastest in round 14 (`m_fast`). Each line under `env` that
+starts with `STRATA_` is a switch. Without it the engine runs that part as upstream does. Two rules from the
+measurements:
+
+- Do not set `STRATA_VHEAD_BITPLANE=1`. It gave wrong text on this server (round 9).
+- `STRATA_MOE_SPLIT=1` takes about 2 GiB more on each card. On the fullest card 14,039 of 15,356 MiB were used at
+  the peak. Pictures with this switch on, and three or more long conversations at once, were not tested. If memory
+  runs out, take this one line out.
+
+The recipe's config has no `"arch"` key, the same as the config that was measured. Upstream's setup writes
+`"arch": "qwen4exp_q4_lite"`, and the server chooses its default sampling by it. That was not measured here.
+
+## Cards
+
+`host_gpus` in `<instance>.kit.json` lists the host's cards by the number in `/dev/nvidia<N>`. Inside the container
+they count from 0 in that order. So an instance on host cards 2 and 3 has `"host_gpus": [2, 3]` and, in its config,
+`"gpu": [0, 1]`. The kit checks that the two lists have the same length.

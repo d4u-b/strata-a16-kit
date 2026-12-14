@@ -1,0 +1,11 @@
+{
+ "label": "a16",
+ "build": 1,
+ "strata": {"path": "strata", "url": "https://github.com/Niko1221/Strata.git", "pin": "v0.2.30"},
+ "cuda_archs": "86",
+ "geometries": ["q4_lite", "flash_next"],
+ "images": {
+  "build": {"name": "localhost/strata-a16-build", "version": "cuda12.1-1", "file": "images/build.Containerfile"},
+  "run": {"name": "localhost/strata-a16-run", "version": "py312-1", "file": "images/run.Containerfile"}
+ }
+}

@@ -1,0 +1,320 @@
+"""Models: from the published GGUF files to what the engine loads.
+
+A recipe (models/<name>.json) names the source files with their sizes and checksums, the preparation steps with
+their exact arguments, and the run config.  The steps are Strata's own tools (terminal/tools) of the release that
+will serve the model.  They run in the run image, on the processor only, with no network.  The models folder is
+mounted read-only: a step can never change a source file.  Everything that is made goes under the data folder.
+
+In a recipe, {models} and {data} are the two folders as the container sees them, {src.ID} is a source file,
+{out.ID} a prepared file, {engine} the engine folder of the recipe's geometry and {instance} the instance name.
+"""
+import argparse
+import json
+import os
+import subprocess
+
+from .core import ROOT, Stop, data_dir, models_dir, need_image, podman, read_json, say, sha256_file, write_json
+from . import build
+
+IN_MODELS, IN_DATA = "/models", "/data"
+
+
+def recipe_path(name):
+    return os.path.join(ROOT, "models", name + ".json")
+
+
+def names():
+    d = os.path.join(ROOT, "models")
+    return sorted(n[:-5] for n in os.listdir(d) if n.endswith(".json"))
+
+
+def load(name):
+    r = read_json(recipe_path(name))
+    if not r:
+        raise Stop("there is no recipe models/%s.json. Recipes: %s" % (name, ", ".join(names()) or "none"))
+    for key in ("name", "geometry", "sources", "prepare", "config"):
+        if key not in r:
+            raise Stop("models/%s.json has no %r" % (name, key))
+    return r
+
+
+def places(r, instance=None):
+    """The placeholders of a recipe, as the container sees them."""
+    p = {"{models}": IN_MODELS, "{data}": IN_DATA, "{engine}": "/release/engine-" + r["geometry"],
+         "{instance}": instance or r["name"], "{name}": r["name"]}
+    for s in r["sources"]:
+        p["{src.%s}" % s["id"]] = fill(s["path"], p)
+    for s in r["prepare"]:
+        p["{out.%s}" % s["id"]] = fill(s["output"], p)
+    return p
+
+
+def fill(text, p):
+    for k, v in p.items():
+        text = text.replace(k, v)
+    return text
+
+
+def on_host(path):
+    """A container path of the models or the data folder, on this machine."""
+    if path.startswith(IN_MODELS + "/"):
+        return os.path.join(models_dir(), path[len(IN_MODELS) + 1:])
+    if path.startswith(IN_DATA + "/"):
+        return os.path.join(data_dir(), path[len(IN_DATA) + 1:])
+    raise Stop("%s is neither under {models} nor under {data}" % path)
+
+
+def steps(r):
+    p = places(r)
+    out = []
+    for s in r["prepare"]:
+        out.append({"id": s["id"], "tool": s["tool"], "output": fill(s["output"], p), "source": fill(s.get("source", ""), p),
+                    "args": [fill(a, p) for a in s.get("args", [])], "python": s.get("python", ""), "after": s.get("after", ""),
+                    "done_when": s.get("done_when", ""), "stamp_args": s.get("stamp_args", [])})
+    return out
+
+
+# These two run inside the run image, from the release's terminal/ folder, so that Strata's own stamp functions
+# decide: was a prepared file made by a tool version this release still accepts, and from this source file?
+CHECK = r'''
+import json, sys
+from pathlib import Path
+from strata_control import prepared_files as P
+out = []
+for s in json.loads(sys.argv[1]):
+    o, tool = Path(s["output"]), s["tool"]
+    if not o.exists():
+        state = "missing"
+    elif tool not in P.CURRENT:
+        state = "there"
+    elif P.stale(o, tool):
+        state = "old: " + P.stale(o, tool)
+    elif not P.stamp_path(o).exists():
+        state = "there, without a stamp (not made by the kit; taken as it is)"
+    elif s["source"] and Path(s["source"]).exists() and P.source_state(o, Path(s["source"]), s["stamp_args"] or None) == "changed":
+        state = "made from another source file than the one that is here"
+    else:
+        state = "current (%s, output version %d)" % (tool, P.version_of(o))
+    out.append({"id": s["id"], "tool": tool, "output": s["output"], "state": state})
+print(json.dumps(out))
+'''
+
+STEP = r'''
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+from strata_control import prepared_files as P
+s = json.loads(sys.argv[1])
+VERIFIED = bool(s["verified"])
+final = Path(s["output"])
+part = final.with_name(final.name + ".kit-part")
+if part.is_dir():
+    shutil.rmtree(str(part))
+elif part.exists():
+    part.unlink()
+part.parent.mkdir(parents=True, exist_ok=True)
+OUTPUT, SOURCE = str(part), s["source"]
+if s["python"]:
+    exec(s["python"])
+else:
+    args = [a.replace(s["output"], OUTPUT) for a in s["args"]]
+    rc = subprocess.call([sys.executable] + args)
+    if rc != 0:
+        sys.exit("the tool ended with exit code %d" % rc)
+if not part.exists():
+    sys.exit("the tool wrote nothing to " + OUTPUT)
+if s["done_when"] and not (part / s["done_when"]).is_file():
+    sys.exit("the tool did not write " + s["done_when"])
+if s["after"]:
+    exec(s["after"])
+if final.is_dir():
+    shutil.rmtree(str(final))
+elif final.exists():
+    final.unlink()
+old = P.stamp_path(final)
+if old.exists() and not final.exists():
+    old.unlink()
+os.rename(str(part), str(final))
+if s["tool"] in P.CURRENT:
+    P.stamp(final, s["tool"], source=P.source_identity(Path(SOURCE), s["stamp_args"] or None) if SOURCE else None)
+print("KIT-STEP-OK " + s["id"])
+'''
+
+
+def in_run_image(rdir, code, arg, write=False, quiet=False):
+    """Run a piece of Python in the run image with the release, the models (read-only) and the data folder."""
+    image = need_image("run")
+    for d in (data_dir(), models_dir()):
+        os.makedirs(d, exist_ok=True)
+    cmd = [podman(), "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "sh",
+           "-v", "%s:/release:ro" % rdir, "-v", "%s:%s:ro" % (models_dir(), IN_MODELS),
+           "-v", "%s:%s:%s" % (data_dir(), IN_DATA, "rw" if write else "ro"),
+           "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONUNBUFFERED=1", "-w", "/release/terminal",
+           image, "-c", 'exec python -c "$0" "$1"', code, json.dumps(arg)]
+    if quiet:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        return p.returncode, p.stdout, p.stderr
+    return subprocess.call(cmd), "", ""
+
+
+def verified_cache():
+    return data_dir("prepared", ".verified.json")
+
+
+def source_rows(r, verify=False):
+    """[(source, host path, state, ok)].  A checksum that was right once is remembered by size and time."""
+    p = places(r)
+    cache = read_json(verified_cache(), {})
+    rows = []
+    for s in r["sources"]:
+        path = on_host(fill(s["path"], p))
+        if not os.path.exists(path):
+            rows.append((s, path, "MISSING", False))
+            continue
+        st = os.stat(path)
+        key = "%s:%d:%d" % (s.get("sha256"), st.st_size, int(st.st_mtime))
+        if s.get("bytes") and st.st_size != s["bytes"]:
+            rows.append((s, path, "WRONG SIZE: %d bytes here, %d in the recipe" % (st.st_size, s["bytes"]), False))
+        elif not s.get("sha256"):
+            rows.append((s, path, "there; the recipe pins no checksum (./kit model lock %s)" % r["name"], True))
+        elif cache.get(path) == key:
+            rows.append((s, path, "ok, checksum was right when last read", True))
+        elif verify:
+            say("  reading %s (%.1f GB) for its checksum ..." % (os.path.basename(path), st.st_size / 1e9))
+            if sha256_file(path) == s["sha256"]:
+                cache[path] = key
+                os.makedirs(os.path.dirname(verified_cache()), exist_ok=True)
+                write_json(verified_cache(), cache)
+                rows.append((s, path, "ok, checksum right", True))
+            else:
+                rows.append((s, path, "WRONG CHECKSUM: this is not the file the recipe names", False))
+        else:
+            rows.append((s, path, "size right; checksum not read yet (--verify)", True))
+    return rows
+
+
+def check(name, rel=None, verify=False):
+    r = load(name)
+    rdir = build.need_release(rel, r["geometry"])
+    say("model %s on release %s (geometry %s)" % (name, os.path.basename(rdir), r["geometry"]))
+    rows = source_rows(r, verify)
+    for s, path, state, ok in rows:
+        say("  source    %-12s %-58s %s" % (s["id"], os.path.basename(path), state))
+    bad = [s["id"] for s, _, _, ok in rows if not ok]
+    rc, out, err = in_run_image(rdir, CHECK, steps(r), quiet=True)
+    if rc != 0:
+        raise Stop("could not ask the release about the prepared files:\n  " + "\n  ".join(err.strip().splitlines()[-5:]))
+    states = json.loads(out.strip().splitlines()[-1])
+    todo = []
+    for row in states:
+        say("  prepared  %-12s %-58s %s" % (row["id"], row["output"].replace(IN_DATA, "{data}"), row["state"]))
+        if row["state"] == "missing" or row["state"].startswith(("old", "made from")):
+            todo.append(row["id"])
+    if bad:
+        say("  -> source file(s) not right: %s. Models folder: %s" % (", ".join(bad), models_dir()))
+    elif todo:
+        say("  -> to do: ./kit model prepare %s   (%s)" % (name, ", ".join(todo)))
+    else:
+        say("  -> ready: ./kit model config %s, then ./kit serve start %s" % (name, name))
+    return bad, todo, r, rdir
+
+
+def prepare(name, rel=None, force=False, dry=False, verify=True):
+    bad, todo, r, rdir = check(name, rel, verify=verify and not dry)
+    need = {}
+    for s in r["sources"]:
+        need[fill(s["path"], places(r))] = s
+    all_verified = all(st.startswith("ok") for _, _, st, _ in source_rows(r))
+    done = set()
+    for s in steps(r):
+        redo = force or s["id"] in todo or (s["source"] in [x["output"] for x in steps(r) if x["id"] in done])
+        if not redo:
+            continue
+        src = need.get(s["source"])
+        if src and src["id"] in bad:
+            raise Stop("step %s needs the source file %s, which is not right. Nothing was run." % (s["id"], src["id"]))
+        show = "python -c ..." if s["python"] else "python " + " ".join(s["args"])
+        say("\n== step %s (%s)\n   %s\n   -> %s" % (s["id"], s["tool"], show, s["output"]))
+        done.add(s["id"])
+        if dry:
+            continue
+        s["verified"] = all_verified
+        rc, _, _ = in_run_image(rdir, STEP, s, write=True)
+        if rc != 0:
+            raise Stop("step %s failed. Nothing after it was run, and nothing half made is left in place of a good file." % s["id"])
+    if dry:
+        say("\n(dry run: nothing was run)")
+    elif done:
+        say("")
+        check(name, rel)
+    return 0
+
+
+def lock(name):
+    """Write the sizes and checksums of the source files that are on this machine into the recipe."""
+    r = load(name)
+    p = places(r)
+    for s in r["sources"]:
+        path = on_host(fill(s["path"], p))
+        if not os.path.exists(path):
+            raise Stop("%s is not here: %s" % (s["id"], path))
+        say("reading %s (%.1f GB)" % (os.path.basename(path), os.path.getsize(path) / 1e9))
+        size, digest = os.path.getsize(path), sha256_file(path)
+        if s.get("sha256") and s["sha256"] != digest:
+            say("  NOTE: the recipe named another file (%s...). It now records the one that is here (%s...)." % (s["sha256"][:12], digest[:12]))
+        s["bytes"], s["sha256"] = size, digest
+    write_json(recipe_path(name), r)
+    say("models/%s.json now pins %d file(s). Look at git diff, then commit it." % (name, len(r["sources"])))
+
+
+def config_path(instance):
+    return data_dir("configs", instance + ".json")
+
+
+def config(name, instance=None, force=False):
+    """Write the run config of an instance from the recipe.  It is yours to edit afterwards."""
+    r = load(name)
+    instance = instance or name
+    path = config_path(instance)
+    if os.path.exists(path) and not force:
+        raise Stop("%s is there already and may hold your changes. --force writes the recipe's config over it." % path)
+    for d in ("configs", "logs", "profiles"):
+        os.makedirs(data_dir(d), exist_ok=True)
+    write_json(path, json.loads(fill(json.dumps(r["config"]), places(r, instance))))
+    write_json(path[:-5] + ".kit.json", {"recipe": name, "geometry": r["geometry"], "release": "",
+                                        "host_gpus": r.get("host_gpus", [0, 1, 2, 3]), "restart": "no"})
+    say("wrote %s\n      %s  (the kit's own settings: release, cards, restart)\nStart it with: ./kit serve start %s"
+        % (path, path[:-5] + ".kit.json", instance))
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="kit model")
+    sub = ap.add_subparsers(dest="what")
+    sub.add_parser("list")
+    for w in ("check", "prepare", "lock", "config"):
+        p = sub.add_parser(w)
+        p.add_argument("name")
+        if w in ("check", "prepare"):
+            p.add_argument("--release")
+        if w == "check":
+            p.add_argument("--verify", action="store_true", help="read every source file and compare its checksum")
+        if w == "prepare":
+            p.add_argument("--force", action="store_true", help="run every step again")
+            p.add_argument("--dry-run", action="store_true", help="print the steps, run nothing")
+            p.add_argument("--no-verify", action="store_true", help="do not read the source files for their checksums")
+        if w == "config":
+            p.add_argument("--instance")
+            p.add_argument("--force", action="store_true")
+    a = ap.parse_args(argv)
+    if a.what == "check":
+        check(a.name, a.release, a.verify)
+    elif a.what == "prepare":
+        prepare(a.name, a.release, a.force, a.dry_run, not a.no_verify)
+    elif a.what == "lock":
+        lock(a.name)
+    elif a.what == "config":
+        config(a.name, a.instance, a.force)
+    else:
+        for n in names():
+            r = load(n)
+            say("%-34s %-11s %s" % (n, r["geometry"], r.get("about", "")))
+    return 0
