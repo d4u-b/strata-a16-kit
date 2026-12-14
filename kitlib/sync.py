@@ -196,6 +196,22 @@ def one_tar(dest):
     return tar
 
 
+def extract_plain(t, members, into):
+    """Write a tar's plain files and folders under `into`; nothing else is taken, and no path leaves it."""
+    n = 0
+    for m in members:
+        dst = inside(into, m.name.rstrip("/"))
+        if m.isdir():
+            os.makedirs(dst, exist_ok=True)
+        elif m.isreg():
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as out:
+                shutil.copyfileobj(t.extractfile(m), out, 1 << 20)
+            os.chmod(dst, 0o755 if m.mode & 0o100 else 0o644)
+            n += 1
+    return n
+
+
 def unpack_tar(path):
     """A sync .tar -> out/sync/in/<name>.  Only plain files and folders under one top folder are taken."""
     with tarfile.open(path, "r:") as t:
@@ -207,11 +223,10 @@ def unpack_tar(path):
         for m in members:
             if not (m.isreg() or m.isdir()):
                 raise Stop("%s holds something that is not a file or a folder: not a sync file" % path)
-            inside("/x", m.name)
         into = sync_dir("in")
         shutil.rmtree(os.path.join(into, top), ignore_errors=True)
         os.makedirs(into, exist_ok=True)
-        t.extractall(into, members)
+        extract_plain(t, members, into)
     return os.path.join(into, top)
 
 
@@ -685,12 +700,8 @@ def apply_laptop(folder, info):
     n = 0
     if os.path.exists(res):
         with tarfile.open(res, "r:gz") as t:
-            members = [m for m in t.getmembers() if m.isreg() or m.isdir()]
-            for m in members:
-                inside("/x", m.name)
             os.makedirs(into, exist_ok=True)
-            t.extractall(into, members)
-            n = sum(1 for m in members if m.isreg())
+            n = extract_plain(t, t.getmembers(), into)
     if os.path.exists(os.path.join(folder, "doctor.txt")):
         os.makedirs(into, exist_ok=True)
         shutil.copy(os.path.join(folder, "doctor.txt"), into)
