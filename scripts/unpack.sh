@@ -39,7 +39,9 @@ git -C "$S" checkout -q --detach "$PIN"
 echo "strata/ is at $(git -C "$S" describe --tags --always) ($(echo "$PIN" | cut -c1-12))"
 [ -f "$K/site.env" ] || { cp "$K/site.env.example" "$K/site.env"; echo "wrote $K/site.env from the example: set KIT_MODELS and KIT_DATA in it"; }
 if [ -d "$B/images" ]; then
-    for f in "$B"/images/*.tar; do (cd "$K" && ./kit image load "$f"); done
+    for f in "$B"/images/*.tar "$B"/images/*.tar.zst; do
+        if [ -f "$f" ]; then (cd "$K" && ./kit image load "$f"); fi
+    done
 fi
 if [ -n "$PRE" ] && [ "$PRE" != "false" ] && [ -f "$B/$PRE" ]; then
     OUT=$(cd "$K" && python3 -c "import sys; sys.dont_write_bytecode=True; sys.path.insert(0,'.'); from kitlib.core import out_dir; print(out_dir('releases'))")

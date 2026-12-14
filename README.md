@@ -41,7 +41,7 @@ On the laptop:
 ```sh
 git clone --recurse-submodules <this repo> && cd strata-a16-kit
 ./kit doctor
-./kit image build && ./kit image save      # about 25 minutes, 8 GB
+./kit image build && ./kit image save      # pulls two base images (about 7 GB) the first time
 ./kit source apply                         # upstream + patches -> out/src/<release>
 ./kit build                                # optional here: a test compile, and a prebuilt release for the bundle
 ./kit bundle --images --release            # one folder: kit, Strata, images, release
@@ -63,6 +63,9 @@ vi site.env                                # KIT_MODELS and KIT_DATA
 
 `./kit serve start` refuses to start on cards that already hold memory. The kit stops only what it started. Stop
 your present server yourself when you want to switch.
+
+To try a config with no cards and no model, on either machine: `./kit serve start <instance> --mock`. It runs
+Strata's server from the release with its mock engine.
 
 ## When things change
 

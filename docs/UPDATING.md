@@ -57,7 +57,7 @@ git -C strata diff <old>..<new> -- terminal/tools/iq_pack.py terminal/strata_con
 ## 3. Build and test on the laptop
 
 ```sh
-./kit build                      # both shapes; about 35 minutes each on a 12-core laptop with 3 jobs
+./kit build                      # both shapes; the first one took 18 minutes on a 12-core laptop with 3 jobs
 ```
 
 The laptop has no card. A build that compiles and an engine that prints its version is all it can show.

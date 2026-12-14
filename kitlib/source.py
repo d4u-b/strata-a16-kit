@@ -187,6 +187,10 @@ def status():
             [p["sha256"] for p in info["patches"] if p["kind"] == "a16"] == \
             [sha256_file(os.path.join(ROOT, "patches", f)) for f, _ in series(())]
         say("applied tree:   %s  %s" % (info["tree"][:12], "(current)" if same else "(OLD: the pin or a patch changed since; run ./kit source apply)"))
+        extra = [os.path.basename(p["file"]) for p in info["patches"] if p["kind"] == "optional"]
+        if extra:
+            say("                it holds optional patch(es): %s. A build from it is not the plain release: "
+                "raise \"build\" in kit.json for it, or run ./kit source apply to take them out." % ", ".join(extra))
     else:
         say("applied tree:   none yet (./kit source apply)")
 

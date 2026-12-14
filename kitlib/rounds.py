@@ -47,7 +47,7 @@ def main(argv):
            "-v", "%s:/harness:ro" % os.path.join(ROOT, "harness"), "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/data/rounds/" + name
            ] + cards + [image, "-c", 'exec python /harness/a16_ab.py "$@"', "a16_ab",
                         "--config", "/data/configs/%s.json" % a.instance, "--python", "/venv/bin/python",
-                        "--server", "/release/terminal/serve/server.py", "--out", "/data/rounds/" + name] + (
+                        "--server", "/release/terminal/serve/server.py", "--own-engine", "--out", "/data/rounds/" + name] + (
         ["--engine", "mock"] if a.mock else []) + extra
     if not listing:
         say("round %s on release %s: results in %s" % (name, rel, out))

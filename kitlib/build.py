@@ -49,6 +49,20 @@ def build(geometries, n_jobs, force=False):
     src, info = current_source(rel)
     image = need_image("build")
     rdir = release_dir(rel)
+    extra = [os.path.basename(p["file"]) for p in info["patches"] if p["kind"] == "optional"]
+    done = read_json(os.path.join(rdir, "RELEASE.json"))
+    if done and done.get("engines") and done.get("source", {}).get("tree") != info["tree"] and not force:
+        raise Stop("release %s is built from another source tree (%s) than the one applied now (%s). A release is not "
+                   "changed after it is built: raise \"build\" in kit.json for a new one, or pass --force to build this "
+                   "one again from the new tree." % (rel, done["source"]["tree"][:12], info["tree"][:12]))
+    if done and done.get("source", {}).get("tree") != info["tree"] and force:
+        for g in c["geometries"]:          # an engine of the old tree must not stay under the new tree's name
+            stale = os.path.join(rdir, "engine-" + g)
+            if g not in geometries and os.path.exists(stale):
+                shutil.rmtree(stale)
+                say("removed engine-%s: it was built from the old source tree (build it again: ./kit build --geometry %s)" % (g, g))
+    if extra:
+        say("note: this source holds optional patch(es): %s" % ", ".join(extra))
     os.makedirs(rdir, exist_ok=True)
     built = []
     for g in geometries:

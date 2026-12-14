@@ -88,6 +88,12 @@ measurements:
 The recipe's config has no `"arch"` key, the same as the config that was measured. Upstream's setup writes
 `"arch": "qwen4exp_q4_lite"`, and the server chooses its default sampling by it. That was not measured here.
 
+## Who can reach the server
+
+The recipe's config has `"host": "0.0.0.0"`: the server listens on every network of the machine, as the config
+that was measured does. With `"host": "127.0.0.1"` only the machine itself can reach it. Strata recommends an API
+key for anything wider than that. The config carries none: add it the way your present server gets its key.
+
 ## Cards
 
 `host_gpus` in `<instance>.kit.json` lists the host's cards by the number in `/dev/nvidia<N>`. Inside the container

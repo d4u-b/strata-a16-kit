@@ -1164,6 +1164,9 @@ def main():
                     help="container mode: a mount, e.g. /data=/opt/.../Strata-data (repeatable); --out must be inside one")
     ap.add_argument("--server-log", default="/data/server.log", help="container mode: the server's log, container path")
     ap.add_argument("--engine", default="strata", help=argparse.SUPPRESS)   # "mock": a dry run of this script without a GPU
+    ap.add_argument("--own-engine", action="store_true", help="every arm runs the engine the config names (an engine "
+                    "that has all the switches, as a strata-a16-kit release); without it some arms name the engine "
+                    "folder of the round they were written for and are left out when it is not there")
     ap.add_argument("--list", action="store_true", help="print the arms and exit")
     a = ap.parse_args()
     if a.pack:
@@ -1249,6 +1252,13 @@ def main():
         arm_of["base"] = dict(load_arm("base", "round 6's r_pm2", S11, 2, new=False))
     if a.stage == "head":         # ... and here the settings of 2026-12-12, on the engine the live config names
         arm_of["base"] = head_arm("base", "the live settings: 12 / 12 / 12 / 4, up to 2 drafts per slot", new=False)
+    if a.own_engine:              # one engine holds every switch: an arm changes switches only, never the program
+        for n in list(names):
+            arm = dict(arm_of[n])
+            arm.pop("needs", None)
+            if "cfg" in arm:
+                arm["cfg"] = dict((k, v) for k, v in arm["cfg"].items() if k not in ("exe", "lib_dirs"))
+            arm_of[n] = arm
     for n in list(names):
         need = arm_of[n].get("needs")
         if need and not os.path.isfile(to_host(a, need)):

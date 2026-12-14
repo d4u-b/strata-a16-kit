@@ -40,8 +40,14 @@ def build(kind, base=None):
     say("built %s  (%s)" % (ref, (image_id(ref) or "")[:12]))
 
 
-def archive_path(kind):
+def archive_base(kind):
     return out_dir("images", image_ref(kind).split("/", 1)[-1].replace(":", "_").replace("/", "_") + ".tar")
+
+
+def archive_path(kind):
+    """The saved archive of an image: <name>.tar.zst when it was packed with zstd, else <name>.tar."""
+    base = archive_base(kind)
+    return base + ".zst" if os.path.exists(base + ".zst") else base
 
 
 def save(kind):
@@ -49,11 +55,16 @@ def save(kind):
     iid = image_id(ref)
     if not iid:
         raise Stop("%s is not built here: ./kit image build %s" % (ref, kind))
-    path = archive_path(kind)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    if os.path.exists(path):
-        os.remove(path)
-    run([podman(), "save", "--format", "docker-archive", "-o", path, ref])
+    base = archive_base(kind)
+    os.makedirs(os.path.dirname(base), exist_ok=True)
+    for old in (base, base + ".json", base + ".zst", base + ".zst.json"):
+        if os.path.exists(old):
+            os.remove(old)
+    run([podman(), "save", "--format", "docker-archive", "-o", base, ref])
+    path = base
+    if shutil.which("zstd"):               # about half the size to carry; the server unpacks it with zstd again
+        run(["zstd", "-q", "-T0", "-6", "--rm", base, "-o", base + ".zst"])
+        path = base + ".zst"
     write_json(path + ".json", {"image": ref, "id": iid, "kind": kind, "sha256": sha256_file(path),
                                 "bytes": os.path.getsize(path)})
     say("saved %s\n  %s  (%.1f GB)" % (ref, path, os.path.getsize(path) / 1e9))
@@ -66,7 +77,17 @@ def load(path):
     say("checking %s" % os.path.basename(path))
     if sha256_file(path) != meta["sha256"]:
         raise Stop("%s is damaged (its checksum differs): copy it again" % path)
-    run([podman(), "load", "-i", path])
+    if path.endswith(".zst"):
+        if not shutil.which("zstd"):
+            raise Stop("this archive is packed with zstd, which is not on this machine")
+        import subprocess
+        z = subprocess.Popen(["zstd", "-dc", path], stdout=subprocess.PIPE)
+        rc = subprocess.call([podman(), "load"], stdin=z.stdout)
+        z.stdout.close()
+        if z.wait() != 0 or rc != 0:
+            raise Stop("podman could not load %s" % path)
+    else:
+        run([podman(), "load", "-i", path])
     got = image_id(meta["image"])
     if not got:
         raise Stop("podman loaded the archive, but there is no image named %s now" % meta["image"])
