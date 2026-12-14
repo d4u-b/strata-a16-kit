@@ -180,6 +180,60 @@ def start(name, rel=None, mock=False, replace=False, wait=True, force=False, res
     return 1
 
 
+# Runs in the run image, from the release's terminal/ folder: the release's own server code says how it reads the
+# config - which engines it would start, on which cards, with which arguments.  Nothing is started.
+PLAN = r'''
+import json, sys
+from serve import replicas as rp
+import serve.server as S
+cfg = json.load(open(sys.argv[1]))
+try:
+    groups = rp.gpu_groups(cfg)
+    items = [(i, g, rp.replica_cfg(cfg, i, g)) for i, g in enumerate(groups)] if groups else [(0, S.gpu_list(cfg), cfg)]
+    out = []
+    for i, g, rc in items:
+        out.append({"i": i, "gpus": g, "args": S.engine_args(rc, rc.get("exe"), announce=False),
+                    "env": rc.get("env") or {}, "log": rc.get("log")})
+    print("KIT-PLAN " + json.dumps({"engines": out, "router": bool(groups)}))
+except Exception as e:
+    print("KIT-PLAN " + json.dumps({"error": "%s: %s" % (type(e).__name__, e)}))
+'''
+
+
+def plan(name, rel=None):
+    """What the release's server would start for this config: engines, cards, arguments.  Starts nothing."""
+    import subprocess
+    cfg, kit = instance(name)
+    rel = rel or kit.get("release") or release_name()
+    rdir = build.need_release(rel, kit.get("geometry"))
+    image = need_image("run")
+    p = subprocess.run([podman(), "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "sh",
+                        "-v", "%s:/release:ro" % rdir, "-v", "%s:/data:ro" % data_dir(), "-e", "PYTHONDONTWRITEBYTECODE=1",
+                        "-w", "/release/terminal", image, "-c", 'exec python -c "$0" "$1"', PLAN,
+                        "/data/configs/%s.json" % name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    line = [l for l in p.stdout.splitlines() if l.startswith("KIT-PLAN ")]
+    if not line:
+        raise Stop("the release's server code could not read the config:\n  " + "\n  ".join((p.stderr or p.stdout).strip().splitlines()[-6:]))
+    res = json.loads(line[-1][len("KIT-PLAN "):])
+    if res.get("error"):
+        raise Stop("release %s does not take this config: %s" % (rel, res["error"]))
+    host = [int(g) for g in kit.get("host_gpus", [])]
+    say("%s on release %s, port %s: %s" % (name, rel, cfg.get("port"),
+        "router, %d engines behind one port" % len(res["engines"]) if res["router"] else "one engine"))
+    for e in res["engines"]:
+        a = e["args"]
+        val = lambda f: a[a.index(f) + 1] if f in a and a.index(f) + 1 < len(a) else "-"   # noqa: E731
+        cards = e["gpus"] if isinstance(e["gpus"], list) else [e["gpus"]]
+        say("  engine %d: card(s) %s in the container = host card(s) %s" % (
+            e["i"], ",".join(str(c) for c in cards), ",".join(str(host[c]) if c < len(host) else "?" for c in cards)))
+        say("    requests at once %s, context %s, experts cache %s, layers %s" % (
+            val("--batch"), val("--max-context"), val("--expert-cache"), val("--layer-split") if "--layer-split" in a else "one card"))
+        say("    switches: %s" % (" ".join("%s=%s" % (k.replace("STRATA_", ""), v) for k, v in sorted(e["env"].items())
+                                           if k.startswith("STRATA_")) or "none"))
+        say("    measured profile: %s    log: %s" % (val("--expert-profile-save"), e["log"]))
+    return 0
+
+
 def stop(name):
     have = container(name)
     if not have:
@@ -237,7 +291,12 @@ def main(argv):
         if w == "logs":
             p.add_argument("-n", type=int, default=40)
     sub.add_parser("status")
+    pl = sub.add_parser("plan")
+    pl.add_argument("instance")
+    pl.add_argument("--release")
     a = ap.parse_args(argv)
+    if a.what == "plan":
+        return plan(a.instance, a.release)
     if a.what == "start":
         return start(a.instance, a.release, a.mock, a.replace, not a.no_wait, a.force, a.restart)
     if a.what == "stop":

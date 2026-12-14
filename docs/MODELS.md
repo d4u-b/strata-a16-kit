@@ -111,7 +111,7 @@ The recipe's config has `"host": "0.0.0.0"`: the server listens on every network
 that was measured does. With `"host": "127.0.0.1"` only the machine itself can reach it. Strata recommends an API
 key for anything wider than that. The config carries none: add it the way your present server gets its key.
 
-## Variants: 4 cards, 3 cards, 1 card
+## Variants: 4, 3, 2 cards and 1 card
 
 A recipe can hold several settings of the same model. `./kit model list` shows them. For Qwen4:
 
@@ -120,6 +120,7 @@ A recipe can hold several settings of the same model. `./kit model list` shows t
 | `4gpu` (default) | 4 | 4 | 256K | every A16 switch, layers 12 / 12 / 12 / 4 | round 14 (`m_fast`) |
 | `3gpu` | 3 | 3 | 256K | heads, matrices, attention, top-k and lookup drafts divided; the engine divides the layers | no |
 | `3gpu-moe` | 3 | 3 | 256K | `3gpu` plus the experts on all cards and the commits at the same time | no, never run on 3 cards |
+| `2gpu` | 2 | 3 | 256K | the same switches as `3gpu` | no, never run |
 | `1gpu` | 1 | 3 | 128K | 2000 MiB of experts on the card, the rest read from system memory; no A16 switch | no |
 
 ```sh
@@ -143,6 +144,49 @@ a card, and with 3 cards each card already holds more of the model. To find out 
 ```sh
 ./kit round q3 --name three-cards -- --arms base,m_moe,m_all --rounds 3 --sample --long
 ```
+
+## Router mode: several engines behind one port
+
+Strata has this built in and calls it replicas (`serve/replicas.py`): one server and one port, one engine per
+group of cards. A request goes to the engine with the lowest cost. The cost is the part of the prompt that engine
+would have to read again, plus a charge for each request already running there. So the next turn of a conversation
+goes back to the engine that holds its cache, unless that engine is much busier. The kit does not add a router of
+its own; it writes the config for Strata's.
+
+| Layout | Engines | Requests at once | Context |
+|---|---|---|---|
+| `2+2` | 2 cards + 2 cards (variant `2gpu` twice) | 3 in each, 6 in all | 256K |
+| `1+3` | 1 card + 3 cards (variants `1gpu` and `3gpu`) | 3 in each, 6 in all | 128K |
+
+```sh
+./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --instance r22 --layout 2+2
+./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --instance r13 --layout 1+3
+./kit serve plan r13            # what would start: engines, cards, arguments. Starts nothing.
+./kit serve start r13
+# later, the other layout on the same cards and the same port:
+./kit serve stop r13 && ./kit serve start r22
+```
+
+Which cards go to which engine: `--gpus` with the groups parted by `+`. `--layout 1+3 --gpus 3+0,1,2` puts the
+one-card engine on host card 3. The default is the cards from 0 up.
+
+Things to know:
+
+- **One port has one context limit.** Strata's router reports the smallest context of its engines. In `1+3` the
+  one-card engine has 128K, so the layout gives 128K to both, and the 3-card engine uses the memory for experts
+  instead. If you need 256K on three cards beside a one-card engine, start them as two instances on two ports
+  (`--variant 3gpu --gpus 1,2,3 --port 8087` and `--variant 1gpu --gpus 0 --port 8088`) and let the client choose.
+- **Memory.** Every engine keeps its own copy of the experts and of the n-gram table in system memory. Strata can
+  share the experts (`"replica_shared_arena": true` in the config); the kit does not set it.
+- **Processors.** Strata gives each engine its own processor cores.
+- **Logs and profiles.** Each engine has its own: `<instance>.engine.r0.log`, `<instance>-r0-measured.bin`, and so on.
+- **A change of layout is a restart.** Both engines load the model again. The caches of the conversations are lost.
+- **Measuring.** `./kit round` changes the switches of the whole config. It was not written for a config with
+  replicas. Measure the variants one by one (`--variant 2gpu`), then decide on a layout.
+
+Neither layout has run on cards. `./kit serve plan` was run for both: the release's own server code reads the
+configs and gives each engine the cards and arguments shown above. Strata's own 43 tests of the router pass in the
+run image.
 
 On one card the model does not fit: one A16 has 15 GB and the model's trunk alone is 15 GB. The engine keeps the
 experts it uses most on the card and reads the others from system memory. That works and is slower. How much

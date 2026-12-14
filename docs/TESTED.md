@@ -23,6 +23,7 @@ yet.** The server's limits were taken from the facts collected there, not from a
 | Round | `./kit round <instance> --mock -- --arms base,m_ref,m_fast --rounds 1 --sample` | the harness starts and stops the server three times, each arm on the release's engine, and writes its summary. The numbers of a mock engine mean nothing. |
 | Bundle | `./kit bundle --images --release`, the one tar unpacked, `sh unpack.sh` into an empty folder with an **empty podman store** | 3.91 GB. Kit and submodule come up at the right commits with no network. Both images load with the ids they had. The release is unpacked with its hard links. `./kit doctor` is clean, `./kit build` finds both engines built, the mock server starts from the loaded image. About 9 minutes. |
 | Variants | `./kit model config … --variant 3gpu --gpus 1,2,3` and `--variant 1gpu --gpus 0`, both started at once with `--mock` | the configs hold the cards, context, requests at once and switches of each variant; two instances run side by side on their own ports. A wrong number of cards is refused. |
+| Router | `./kit model config … --layout 1+3`, `--layout 2+2`, `--layout 1+3 --gpus 3+0,1,2`, then `./kit serve plan` | the release's own server code reads each config as two engines and gives them the cards, context, experts cache, layer split, switches, logs and profile files the layout names. Strata's own router tests (`serve/test_replicas.py`, 43 tests) pass in the run image. No engine was started. |
 | Doctor | `./kit doctor` in the laptop role, and in the server role on this machine without cards | clean; and 6 plain failures for the missing cards and driver, no crash. |
 | Kit | `source status`, `image list`, `model list` with Python 3.6.8 | run. The other commands were run with Python 3.11 only. |
 
@@ -61,6 +62,10 @@ should give the same bytes on the server; a difference is worth a look. First 16
   downloaded.
 - **A real upstream update.** v0.2.30 is the newest release today. The update path was tried backwards, to 0.2.29
   and 0.2.26, and a conflict was not resolved to the end.
+- **Router mode on cards.** Neither layout has started an engine. That one port takes the smallest context of its
+  engines was read in `serve/replicas.py`, not seen in a run. Which physical card an engine gets when the groups
+  are not in card order (`--gpus 3+0,1,2`) rests on the cards being numbered in the container as on the host.
+- **The `2gpu` variant.** Whether 256K of context for 3 requests fits on two A16 cards is not known.
 - **The 3-card and 1-card variants on cards.** Only their configs were made and started with the mock engine. The
   A16 switches were measured on 4 cards only. `3gpu-moe` has never run anywhere.
 - **Host cards chosen as a subset** (`--gpus 1,2,3`). The kit passes them by device number; the order inside the

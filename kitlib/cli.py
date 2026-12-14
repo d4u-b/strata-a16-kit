@@ -16,7 +16,7 @@ HELP = """strata-a16-kit
   ./kit build [--geometry G]        compile the engine(s) and assemble out/releases/<release>
   ./kit release list|show           what is built
   ./kit model list|check|lock|prepare|config <name>   GGUF files -> what the engine loads
-  ./kit serve start|stop|status|logs <instance>       run a release on the cards
+  ./kit serve plan|start|stop|status|logs <instance>  run a release on the cards (plan: show, start nothing)
   ./kit bundle [--images] [--release]  everything to carry to the other machine, as files
   ./kit round ...                   a measurement round with the harness
 

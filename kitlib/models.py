@@ -312,26 +312,8 @@ def set_arg(args, flag, value):
         args += [flag, value]
 
 
-def config(name, instance=None, force=False, variant=None, gpus=None, port=None):
-    """Write the run config of an instance from the recipe.  It is yours to edit afterwards."""
-    from .core import release_name
-    r = load(name)
-    variants = r.get("variants") or {}
-    variant = variant or r.get("default_variant")
-    if variants and variant not in variants:
-        raise Stop("the recipe has no variant %s. Variants: %s" % (variant, ", ".join(variants)))
-    v = variants.get(variant, {})
-    cards = int(v.get("cards") or len(r["config"].get("gpu") or [0]))
-    host_gpus = [int(g) for g in gpus.split(",")] if gpus else list(range(cards))
-    if len(host_gpus) != cards or len(set(host_gpus)) != cards:
-        raise Stop("variant %s is for %d card(s); --gpus %s names %d" % (variant, cards, gpus, len(set(host_gpus))))
-    instance = instance or (name if not variants or variant == r.get("default_variant") else "%s-%s" % (name, variant))
-    path = config_path(instance)
-    if os.path.exists(path) and not force:
-        raise Stop("%s is there already and may hold your changes. --force writes the recipe's config over it." % path)
-    for d in ("configs", "logs", "profiles"):
-        os.makedirs(data_dir(d), exist_ok=True)
-    c = json.loads(fill(json.dumps(r["config"]), places(r, instance)))
+def apply_variant(c, v):
+    """A variant's changes on a config: keys dropped and set, flags given their values, the env replaced."""
     for key in v.get("drop", []):
         c.pop(key, None)
     c.update(v.get("set", {}))
@@ -339,19 +321,129 @@ def config(name, instance=None, force=False, variant=None, gpus=None, port=None)
         set_arg(c["args"], flag, value)
     if "env" in v:
         c["env"] = dict(v["env"])
-    c["gpu"] = list(range(cards))            # inside the container the cards count from 0
+    return c
+
+
+def cut_arg(args, flag):
+    """Take a flag and its value out of an argument list; returns the value (None when it was not there)."""
+    if flag not in args:
+        return None
+    i = args.index(flag)
+    value = args[i + 1] if i + 1 < len(args) else None
+    del args[i:i + 2]
+    return value
+
+
+def card_groups(gpus, sizes):
+    """--gpus for a layout: the groups parted by "+", for example 3+0,1,2.  Default: the cards from 0 up, in order."""
+    if not gpus:
+        out, n = [], 0
+        for size in sizes:
+            out.append(list(range(n, n + size)))
+            n += size
+        return out
+    groups = [[int(x) for x in part.split(",") if x.strip() != ""] for part in gpus.split("+")]
+    flat = [g for grp in groups for g in grp]
+    if [len(g) for g in groups] != list(sizes) or len(set(flat)) != len(flat):
+        raise Stop("this layout wants groups of %s card(s), parted by +, each card once: for example --gpus %s"
+                   % (" and ".join(str(x) for x in sizes), "+".join(",".join(str(c) for c in g) for g in card_groups(None, sizes))))
+    return groups
+
+
+def router_config(r, layout_name, instance, gpus):
+    """One config with Strata's own replicas (serve/replicas.py): one engine per group of cards behind one port.
+    What the engines share stays in the config; what differs goes into each replica's entry (its "env" is laid over
+    the config's, its "args" are added).  Returns (config, the host's cards)."""
+    lay = r["layouts"][layout_name]
+    parts = [r["variants"][n] for n in lay["replicas"]]
+    groups = card_groups(gpus, [int(v["cards"]) for v in parts])
+    host = sorted(g for grp in groups for g in grp)          # inside the container the cards count from 0, in this order
+    base = json.loads(fill(json.dumps(r["config"]), places(r, instance)))
+    each = [apply_variant(json.loads(json.dumps(base)), v) for v in parts]
+    c = each[0]
+    for key in ("parallel",):
+        if len(set(json.dumps(e.get(key)) for e in each)) != 1:
+            raise Stop("the variants of layout %s differ in %r: one port has one value" % (layout_name, key))
+    for flag, value in sorted(lay.get("args", {}).items()):
+        for e in each:
+            set_arg(e["args"], flag, value)
+    ctx = set(e["args"][e["args"].index("--max-context") + 1] for e in each)
+    if len(ctx) != 1:
+        raise Stop("the variants of layout %s have different contexts (%s). One port has one context limit: give the "
+                   "layout its own \"args\": {\"--max-context\": ...}" % (layout_name, ", ".join(sorted(ctx))))
+    common = dict(kv for kv in each[0].get("env", {}).items() if all(e.get("env", {}).get(kv[0]) == kv[1] for e in each))
+    entries = []
+    for i, (e, grp) in enumerate(zip(each, groups)):
+        cache = cut_arg(e["args"], "--expert-cache")
+        cut_arg(e["args"], "--expert-profile-save")
+        entry = {"gpus": [host.index(g) for g in grp],
+                 "args": (["--expert-cache", cache] if cache else []) +
+                         ["--expert-profile-save", "%s/profiles/%s-r%d-measured.bin" % (IN_DATA, instance, i)]}
+        own = dict(kv for kv in e.get("env", {}).items() if kv[0] not in common)
+        if own:
+            entry["env"] = own
+        entries.append(entry)
+    c["args"] = each[0]["args"]
+    for e in each[1:]:
+        if e["args"] != c["args"]:
+            raise Stop("the variants of layout %s differ in more than their experts cache: the kit cannot put them behind one port" % layout_name)
+    c["env"] = common
+    c["layer_split"] = "auto"                 # every engine divides the layers over its own cards
+    c["gpu"] = list(range(len(host)))
+    c["replicas"] = entries
+    c["port"] = base.get("port")              # the router answers on the recipe's main port, whatever its variants say
+    c.update(lay.get("set", {}))
+    return c, host, groups
+
+
+def config(name, instance=None, force=False, variant=None, gpus=None, port=None, layout=None):
+    """Write the run config of an instance from the recipe.  It is yours to edit afterwards."""
+    from .core import release_name
+    r = load(name)
+    variants = r.get("variants") or {}
+    layouts = r.get("layouts") or {}
+    if layout and variant:
+        raise Stop("give --variant (one engine) or --layout (several engines behind one port), not both")
+    if layout:
+        if layout not in layouts:
+            raise Stop("the recipe has no layout %s. Layouts: %s" % (layout, ", ".join(layouts) or "none"))
+        instance = instance or "%s-%s" % (name, layout.replace("+", "-"))
+    else:
+        variant = variant or r.get("default_variant")
+        if variants and variant not in variants:
+            raise Stop("the recipe has no variant %s. Variants: %s" % (variant, ", ".join(variants)))
+        instance = instance or (name if not variants or variant == r.get("default_variant") else "%s-%s" % (name, variant))
+    path = config_path(instance)
+    if os.path.exists(path) and not force:
+        raise Stop("%s is there already and may hold your changes. --force writes the recipe's config over it." % path)
+    if layout:
+        c, host_gpus, groups = router_config(r, layout, instance, gpus)
+        about = layouts[layout].get("about")
+        what = "layout %s (router): engines on host cards %s" % (layout, " | ".join(",".join(str(g) for g in grp) for grp in groups))
+    else:
+        v = variants.get(variant, {})
+        cards = int(v.get("cards") or len(r["config"].get("gpu") or [0]))
+        host_gpus = sorted(int(g) for g in gpus.split(",")) if gpus else list(range(cards))
+        if len(host_gpus) != cards or len(set(host_gpus)) != cards:
+            raise Stop("variant %s is for %d card(s); --gpus %s names %d" % (variant, cards, gpus, len(set(host_gpus))))
+        c = apply_variant(json.loads(fill(json.dumps(r["config"]), places(r, instance))), v)
+        c["gpu"] = list(range(cards))            # inside the container the cards count from 0
+        about = v.get("about")
+        what = "%s on host card(s) %s" % (variant or "config", ",".join(str(g) for g in host_gpus))
     if port:
         c["port"] = int(port)
+    for d in ("configs", "logs", "profiles"):
+        os.makedirs(data_dir(d), exist_ok=True)
     write_json(path, c)
-    write_json(path[:-5] + ".kit.json", {"recipe": name, "variant": variant or "", "geometry": r["geometry"],
+    write_json(path[:-5] + ".kit.json", {"recipe": name, "variant": variant or "", "layout": layout or "", "geometry": r["geometry"],
                                         "release": release_name(), "host_gpus": host_gpus, "restart": "no"})
     ctx = c["args"][c["args"].index("--max-context") + 1] if "--max-context" in c["args"] else "?"
     say("wrote %s\n      %s" % (path, path[:-5] + ".kit.json"))
-    say("  %s on host card(s) %s, %s requests at once, context %s, port %s, release %s" % (
-        variant or "config", ",".join(str(g) for g in host_gpus), c.get("parallel", "?"), ctx, c.get("port"), release_name()))
-    if v.get("about"):
-        say("  " + v["about"])
-    say("Start it with: ./kit serve start %s" % instance)
+    say("  %s, %s requests at once%s, context %s, port %s, release %s" % (
+        what, c.get("parallel", "?"), " in each engine" if layout else "", ctx, c.get("port"), release_name()))
+    if about:
+        say("  " + about)
+    say("See what would start: ./kit serve plan %s      Start it: ./kit serve start %s" % (instance, instance))
 
 
 def main(argv):
@@ -372,8 +464,10 @@ def main(argv):
             p.add_argument("--no-verify", action="store_true", help="do not read the source files for their checksums")
         if w == "config":
             p.add_argument("--instance", help="the name of the config and of its container")
-            p.add_argument("--variant", help="one of the recipe's variants (./kit model list shows them)")
-            p.add_argument("--gpus", help="the host's cards for it, for example 1,2,3 (default: 0 and up)")
+            p.add_argument("--variant", help="one engine: one of the recipe's variants (./kit model list shows them)")
+            p.add_argument("--layout", help="router: several engines behind one port, one of the recipe's layouts")
+            p.add_argument("--gpus", help="the host's cards: 1,2,3 for a variant; for a layout the groups parted by +, "
+                                          "for example 3+0,1,2 (default: 0 and up)")
             p.add_argument("--port", type=int)
             p.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
@@ -384,11 +478,13 @@ def main(argv):
     elif a.what == "lock":
         lock(a.name)
     elif a.what == "config":
-        config(a.name, a.instance, a.force, a.variant, a.gpus, a.port)
+        config(a.name, a.instance, a.force, a.variant, a.gpus, a.port, a.layout)
     else:
         for n in names():
             r = load(n)
             say("%-34s %-11s %s" % (n, r["geometry"], r.get("about", "")))
             for vn, v in (r.get("variants") or {}).items():
                 say("    --variant %-9s %s" % (vn, v.get("about", "")))
+            for ln, lay in (r.get("layouts") or {}).items():
+                say("    --layout  %-9s %s" % (ln, lay.get("about", "")))
     return 0
