@@ -7,7 +7,7 @@ import os
 import shutil
 import subprocess
 
-from .core import ROOT, Stop, cfg, git, out_dir, release_name, run, say, sha256_file, strata_dir, write_json
+from .core import ROOT, Stop, cfg, git, image_id, image_ref, out_dir, read_json, release_name, run, say, sha256_file, strata_dir, write_json
 from . import build, images, source
 
 
@@ -27,7 +27,24 @@ def main(argv):
     dest = os.path.abspath(a.out or out_dir("bundles", "%s-%s" % (rel, datetime.datetime.now().strftime("%Y%m%d-%H%M"))))
     if os.path.exists(dest):
         raise Stop("%s exists already" % dest)
+    if a.images:
+        for kind in images.KINDS:
+            arch = images.archive_path(kind)
+            if not os.path.exists(arch) or not os.path.exists(arch + ".json"):
+                raise Stop("the %s image is not saved yet: ./kit image save %s" % (kind, kind))
+            if (read_json(arch + ".json") or {}).get("id") != image_id(image_ref(kind)):
+                raise Stop("the saved %s image is not the one that is built now: ./kit image save %s" % (kind, kind))
+    if a.release:
+        build.need_release(rel)
     os.makedirs(dest)
+    try:
+        return write(a, dest, rel, commit)
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+
+
+def write(a, dest, rel, commit):
     branch = git(ROOT, "rev-parse", "--abbrev-ref", "HEAD")
     run(["git", "-C", ROOT, "bundle", "create", os.path.join(dest, "kit.bundle"), branch], capture=True)
     sub = strata_dir()
@@ -41,8 +58,6 @@ def main(argv):
         os.makedirs(os.path.join(dest, "images"))
         for kind in images.KINDS:
             arch = images.archive_path(kind)
-            if not os.path.exists(arch) or not os.path.exists(arch + ".json"):
-                raise Stop("the %s image is not saved yet: ./kit image save %s" % (kind, kind))
             for p in (arch, arch + ".json"):
                 shutil.copy(p, os.path.join(dest, "images"))
             info["images"].append(os.path.basename(arch))
