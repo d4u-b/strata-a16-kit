@@ -363,7 +363,10 @@
       : errNote(err(S.recipes) || 'There is no recipe in models/.');
 
     return [head('Serve', 'Start and stop Strata on the cards. The kit stops only what it started; stop a server of your own yourself before you start one here on the same cards.'),
-      card('Instances', null, box, h('div', { class: 'row' }, button('What runs', () => go('serve.status')))),
+      card('Instances', null, box, h('div', { class: 'row' }, button('What runs', () => go('serve.status')),
+        button("Compare with the recipe's switches", () => go('model.switches', { dry_run: true })),
+        button("Take the recipe's switches", () => go('model.switches', {}, ["Give every instance the recipe's switches?",
+          'It changes the switches in the configs and nothing else in them; a copy of each config is kept. An instance that runs has them after its next start.', 'Change them'])))),
       card('A new config', 'from a recipe', fresh)];
   }
 

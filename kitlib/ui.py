@@ -350,6 +350,9 @@ def action(name, p):
     if name == "model.lock":
         n, _r = recipe_of(p)
         return "Lock the files of %s" % n, ["model", "lock", n], "model"
+    if name == "model.switches":
+        return "The recipe's switches for every instance", ["model", "switches", "--all"] + flags(p, ("dry_run", "--dry-run")), \
+            None if p.get("dry_run") else "model"
     if name == "model.config":
         n, r = recipe_of(p)
         argv = ["model", "config", n]

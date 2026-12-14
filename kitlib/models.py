@@ -11,6 +11,7 @@ In a recipe, {models} and {data} are the two folders as the container sees them,
 import argparse
 import json
 import os
+import shutil
 import subprocess
 
 from .core import ROOT, Stop, data_dir, models_dir, need_image, podman, read_json, say, sha256_file, write_json, task_label
@@ -410,6 +411,7 @@ def config(name, instance=None, force=False, variant=None, gpus=None, port=None,
         instance = instance or "%s-%s" % (name, layout.replace("+", "-"))
     else:
         variant = variant or r.get("default_variant")
+        variant = (r.get("renamed") or {}).get(variant, variant)
         if variants and variant not in variants:
             raise Stop("the recipe has no variant %s. Variants: %s" % (variant, ", ".join(variants)))
         instance = instance or (name if not variants or variant == r.get("default_variant") else "%s-%s" % (name, variant))
@@ -446,6 +448,59 @@ def config(name, instance=None, force=False, variant=None, gpus=None, port=None,
     say("See what would start: ./kit serve plan %s      Start it: ./kit serve start %s" % (instance, instance))
 
 
+def switches(instances, every=False, dry=False):
+    """Give configs that exist already the recipe's switches (the "env" of their variant or layout), for after the
+    recipe changed.  Nothing else in them is touched: ports, hosts, keys, arguments and
+    switches the recipe does not name stay."""
+    folder = data_dir("configs")
+    have = sorted(f[:-9] for f in (os.listdir(folder) if os.path.isdir(folder) else []) if f.endswith(".kit.json"))
+    if not every and not instances:
+        raise Stop("name the instances, or give --all. Instances here: %s" % (", ".join(have) or "none"))
+    changed = []
+    for inst in (have if every else instances):
+        path = config_path(inst)
+        c, kit = read_json(path), read_json(path[:-5] + ".kit.json")
+        if not c or not kit:
+            raise Stop("there is no instance %s. Instances here: %s" % (inst, ", ".join(have) or "none"))
+        r = load(kit["recipe"])
+        if kit.get("layout"):
+            want = router_config(r, kit["layout"], inst, None)[0]
+        else:
+            v = (r.get("renamed") or {}).get(kit.get("variant"), kit.get("variant"))
+            if v and v not in (r.get("variants") or {}):
+                say("%s: left as it is, its variant %s is not in the recipe any more" % (inst, v))
+                continue
+            want = apply_variant(json.loads(fill(json.dumps(r["config"]), places(r, inst))), (r.get("variants") or {}).get(v, {}))
+        # one engine: the config's own env.  A router: each engine's env is its entry's laid over the config's.
+        mine, theirs = c.get("replicas") or [], want.get("replicas") or []
+        if len(mine) != len(theirs):
+            say("%s: left as it is, it has %d engine(s) behind its port and the recipe's layout has %d" % (inst, len(mine) or 1, len(theirs) or 1))
+            continue
+        lines = []
+        for i, (m, t) in enumerate(zip(mine, theirs) if mine else [(c, want)]):
+            now = dict(c.get("env") or {}, **(m.get("env") or {}))
+            for k, value in sorted(dict(want.get("env") or {}, **(t.get("env") or {})).items()):
+                if now.get(k) != value:
+                    m.setdefault("env", {})[k] = value
+                    lines.append("    %s%s=%s   (was %s)" % ("engine %d: " % i if mine else "", k, value, now.get(k, "not set")))
+        if not lines:
+            say("%s: has the recipe's switches already" % inst)
+            continue
+        say("%s (%s): %s" % (inst, kit.get("layout") and "layout " + kit["layout"] or kit.get("variant") or "config",
+                             "would change" if dry else "changed"))
+        for line in lines:
+            say(line)
+        if not dry:
+            shutil.copy2(path, path[:-5] + ".before-switches")
+            write_json(path, c)
+            changed.append(inst)
+    if changed:
+        say("The configs as they were: %s" % " ".join(config_path(i)[:-5] + ".before-switches" for i in changed))
+        say("An instance that runs keeps its old switches until it is started again:")
+        for i in changed:
+            say("  ./kit serve start %s --replace" % i)
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="kit model")
     sub = ap.add_subparsers(dest="what")
@@ -470,8 +525,14 @@ def main(argv):
                                           "for example 3+0,1,2 (default: 0 and up)")
             p.add_argument("--port", type=int)
             p.add_argument("--force", action="store_true")
+    p = sub.add_parser("switches", help="give configs that exist already the recipe's present switches")
+    p.add_argument("instances", nargs="*")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--dry-run", action="store_true", help="show the changes, write nothing")
     a = ap.parse_args(argv)
-    if a.what == "check":
+    if a.what == "switches":
+        switches(a.instances, a.all, a.dry_run)
+    elif a.what == "check":
         check(a.name, a.release, a.verify)
     elif a.what == "prepare":
         prepare(a.name, a.release, a.force, a.dry_run, not a.no_verify, tuple(a.step))

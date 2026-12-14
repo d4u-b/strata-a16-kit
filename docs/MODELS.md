@@ -98,9 +98,36 @@ starts with `STRATA_` is a switch. Without it the engine runs that part as upstr
 measurements:
 
 - Do not set `STRATA_VHEAD_BITPLANE=1`. It gave wrong text on this server (round 9).
-- `STRATA_MOE_SPLIT=1` takes about 2 GiB more on each card. On the fullest card 14,039 of 15,356 MiB were used at
-  the peak. Pictures with this switch on, and three or more long conversations at once, were not tested. If memory
-  runs out, take this one line out.
+- `STRATA_MOE_SPLIT=1` (the experts split) is on in every variant with two or more cards. On 4 cards it takes about
+  2 GiB more on each card; on the fullest one 14,039 of 15,356 MiB were used at the peak. With fewer cards each copy
+  is larger: by the same arithmetic about 2.7 GiB a card on 3 cards and 3 GiB on 2. That was not measured. Pictures
+  with this switch on, and three or more long conversations at once, were not tested. If memory runs out, take this
+  one line out.
+
+The engine decides at every start, for each card's layers, whether it can split them. It needs all their experts in
+card memory, and 1 GiB of room left on each other card after the copies. If not, it leaves those layers whole and
+serves as before. Its log says which it was:
+
+```sh
+grep -h STRATA_MOE_SPLIT <KIT_DATA>/logs/<instance>.engine*.log
+# split:      ... the experts of 13 layers on 3 cards, rows identical, up to ... MiB on each other card; us a layer ...
+# not split:  ... keep their experts on one card: not enough memory on card 1 (...)
+```
+
+## When the recipe's switches change
+
+A config is written once and is yours afterwards, so a change to the recipe does not reach the configs that exist.
+This brings their switches up to date:
+
+```sh
+./kit model switches --all --dry-run    # what would change
+./kit model switches --all              # or name the instances
+./kit serve start <instance> --replace  # an instance that runs has them after its next start
+```
+
+It sets the switches (the `env` lines) that the recipe names for the instance's variant or layout, and nothing else:
+port, host, key, arguments and other `env` lines stay. A value you changed by hand in one of the recipe's switches is
+set back, and the output shows what it was. The config before the change is kept as `<instance>.before-switches`.
 
 The recipe's config has no `"arch"` key, the same as the config that was measured. Upstream's setup writes
 `"arch": "qwen4exp_q4_lite"`, and the server chooses its default sampling by it. That was not measured here.
@@ -118,9 +145,8 @@ A recipe can hold several settings of the same model. `./kit model list` shows t
 | Variant | Cards | Requests at once | Context | What it sets | Measured |
 |---|---|---|---|---|---|
 | `4gpu` (default) | 4 | 4 | 256K | every A16 switch, layers 12 / 12 / 12 / 4 | round 14 (`m_fast`) |
-| `3gpu` | 3 | 3 | 256K | heads, matrices, attention, top-k and lookup drafts divided; the engine divides the layers | no |
-| `3gpu-moe` | 3 | 3 | 256K | `3gpu` plus the experts on all cards and the commits at the same time | no, never run on 3 cards |
-| `2gpu` | 2 | 3 | 256K | the same switches as `3gpu` | no, never run |
+| `3gpu` | 3 | 3 | 256K | every A16 switch; the engine divides the layers | no round; see below |
+| `2gpu` | 2 | 3 | 256K | the same switches as `3gpu` | no |
 | `1gpu` | 1 | 3 | 128K | 2000 MiB of experts on the card, the rest read from system memory; no A16 switch | no |
 
 ```sh
@@ -138,8 +164,10 @@ Instances on different cards run side by side: each has its own container, port,
 share the prepared files, which are only read. `./kit serve start` refuses cards that already hold memory.
 
 The 3-card and 1-card variants take their numbers from configs that existed on the server before the kit. They
-were not part of any round. `3gpu` leaves the experts split out on purpose: on 4 cards its copies took about 2 GiB
-a card, and with 3 cards each card already holds more of the model. To find out what 3 cards can do:
+were not part of any round. `3gpu` and `2gpu` had the experts split left out at first, because its copies take memory.
+On 2026-12-14 the owner of the server tried it there and found it better, so both have it now, and `3gpu-moe` is only
+another name for `3gpu`. `1gpu` has no split: there is no other card in its engine to give experts to. To get
+figures for 3 cards:
 
 ```sh
 ./kit round q3 --name three-cards -- --arms base,m_moe,m_all --rounds 3 --sample --long
@@ -184,8 +212,9 @@ Things to know:
 - **Measuring.** `./kit round` changes the switches of the whole config. It was not written for a config with
   replicas. Measure the variants one by one (`--variant 2gpu`), then decide on a layout.
 
-Neither layout has run on cards. `./kit serve plan` was run for both: the release's own server code reads the
-configs and gives each engine the cards and arguments shown above. Strata's own 43 tests of the router pass in the
+The owner of the server reported `1+3` running there on 2026-12-14; no figures were taken. `2+2` has not been seen on
+cards. `./kit serve plan` was run for both: the release's own server code reads the configs and gives each engine the
+cards and arguments shown above. Strata's own 43 tests of the router pass in the
 run image.
 
 On one card the model does not fit: one A16 has 15 GB and the model's trunk alone is 15 GB. The engine keeps the

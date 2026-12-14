@@ -191,31 +191,7 @@
   },
   "3gpu": {
    "cards": 3,
-   "about": "3 cards, 3 requests at once, 256K context. Heads, matrices, attention and top-k divided over the cards; the layers are divided by the engine (layer_split auto). Not measured: the rounds ran on 4 cards.",
-   "set": {
-    "parallel": 3,
-    "layer_split": "auto"
-   },
-   "args": {
-    "--max-context": "262144",
-    "--expert-cache": "auto"
-   },
-   "env": {
-    "STRATA_NO_ARENA_THP": "1",
-    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-    "STRATA_PIPED_MTP": "2",
-    "STRATA_HEAD_SPLIT": "all",
-    "STRATA_DENSE_SPLIT": "all",
-    "STRATA_DENSE_SPLIT_BATCH": "0",
-    "STRATA_QSA_SPLIT_ATTN": "1",
-    "STRATA_PIPED_LOOKUP": "1",
-    "STRATA_TOPK_SPLIT": "1",
-    "STRATA_GU_NT512": "0"
-   }
-  },
-  "3gpu-moe": {
-   "cards": 3,
-   "about": "3gpu plus the experts on all cards and the commits at the same time. Never run on 3 cards: the experts' copies took about 2 GiB a card on 4 cards. Try it with a round before you rely on it.",
+   "about": "3 cards, 3 requests at once, 256K context. Every A16 switch, the experts split (STRATA_MOE_SPLIT) too; the engine divides the layers (layer_split auto). No round of the kit measured it.",
    "set": {
     "parallel": 3,
     "layer_split": "auto"
@@ -242,7 +218,7 @@
   },
   "2gpu": {
    "cards": 2,
-   "about": "2 cards, 3 requests at once, 256K context. The same switches as 3gpu; the engine divides the layers. Never run: if the engine says at the start that the context does not fit, lower --max-context in the config.",
+   "about": "2 cards, 3 requests at once, 256K context. Every A16 switch, the experts split (STRATA_MOE_SPLIT) too; the engine divides the layers. With 2 cards each holds a copy of half of the other's experts: where there is no room, the engine leaves those layers whole and says so in its log. If it says at the start that the context does not fit, lower --max-context in the config.",
    "set": {
     "parallel": 3,
     "layer_split": "auto"
@@ -261,12 +237,15 @@
     "STRATA_QSA_SPLIT_ATTN": "1",
     "STRATA_PIPED_LOOKUP": "1",
     "STRATA_TOPK_SPLIT": "1",
-    "STRATA_GU_NT512": "0"
+    "STRATA_GU_NT512": "0",
+    "STRATA_MOE_SPLIT": "1",
+    "STRATA_MOE_SPLIT_BATCH": "0",
+    "STRATA_COMMIT_OVERLAP": "1"
    }
   },
   "1gpu": {
    "cards": 1,
-   "about": "1 card, 3 requests at once, 128K context, 2000 MiB of experts on the card and the rest read from system memory. No A16 switch: they divide work over the cards of a split, and here there is one. Not measured.",
+   "about": "1 card, 3 requests at once, 128K context, 2000 MiB of experts on the card and the rest read from system memory. No A16 switch, the experts split neither: they divide work over the cards of one engine, and here there is one. Not measured.",
    "set": {
     "parallel": 3,
     "port": 8088
@@ -284,13 +263,16 @@
    }
   }
  },
+ "renamed": {
+  "3gpu-moe": "3gpu"
+ },
  "layouts": {
   "2+2": {
    "replicas": [
     "2gpu",
     "2gpu"
    ],
-   "about": "Router: two engines of 2 cards each behind one port, 3 requests at once each, 256K context. Strata's own replicas: a request goes to the less busy engine, a conversation's next turn back to the engine that holds its cache. Never run on this server."
+   "about": "Router: two engines of 2 cards each behind one port, 3 requests at once each, 256K context. Strata's own replicas: a request goes to the less busy engine, a conversation's next turn back to the engine that holds its cache."
   },
   "1+3": {
    "replicas": [
@@ -300,7 +282,7 @@
    "args": {
     "--max-context": "131072"
    },
-   "about": "Router: one engine on 1 card and one on 3 cards behind one port, 3 requests at once each. One port has one context limit, the smaller engine's: 128K for both. For 256K on the 3 cards beside a 1-card engine, start them as two instances on two ports instead (--variant 3gpu and --variant 1gpu). Never run on this server."
+   "about": "Router: one engine on 1 card and one on 3 cards behind one port, 3 requests at once each. One port has one context limit, the smaller engine's: 128K for both. For 256K on the 3 cards beside a 1-card engine, start them as two instances on two ports instead (--variant 3gpu and --variant 1gpu)."
   }
  }
 }
