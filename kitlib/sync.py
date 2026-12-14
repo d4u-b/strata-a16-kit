@@ -632,9 +632,9 @@ def apply_server(folder, info):
         need = set(f[3] for f in m["files"]) - carried
         if need and index is None:
             index = local_blobs()
-        lack = [f for f in m["files"] if f[3] in need and f[3] not in index]
+        lack = dict((f[3], f[2]) for f in m["files"] if f[3] in need and f[3] not in index)
         if lack:
-            missing.append("release %s: %d file(s), %s, are neither here nor in the file" % (name, len(lack), mb(sum(f[2] for f in lack))))
+            missing.append("release %s: %d file(s), %s, are neither here nor in the file" % (name, len(lack), mb(sum(lack.values()))))
         if os.path.exists(rdir):
             users = users_of(name)
             if users:
