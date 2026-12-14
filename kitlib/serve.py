@@ -23,6 +23,8 @@ from .models import config_path, engine_cards, instances, set_cards, set_size
 LABEL = "strata-a16.instance"
 CARDS = "strata-a16.cards"          # the host cards a container of the kit runs on, or "none"
 ROUND = "strata-a16.round"
+SETTINGS = "strata-a16.settings"    # tune.digest of the config it was started with
+TRIAL = "strata-a16.trial"          # set when the instance runs with settings on trial (kitlib/speed.py), not with its own config
 BUSY_MIB = 1024                     # a card that holds more than this is in use
 LIB_DIRS = ("/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib")
 IN_IMAGE_LIB = ("/usr/lib64", "/usr/lib/x86_64-linux-gnu")
@@ -168,11 +170,11 @@ def instance(name):
 
 def container(name):
     out = run([podman(), "inspect", "--format", "{{.State.Status}}|{{index .Config.Labels \"%s\"}}|{{index .Config.Labels \"strata-a16.release\"}}"
-               % LABEL, cname(name)], check=False, capture=True)
+               "|{{index .Config.Labels \"%s\"}}|{{.Id}}|{{index .Config.Labels \"%s\"}}" % (LABEL, TRIAL, CARDS), cname(name)], check=False, capture=True)
     if not out:
         return None
-    status, label, rel = (out.split("|") + ["", ""])[:3]
-    return {"status": status, "ours": label == name, "release": rel}
+    status, label, rel, trial, cid, cards = (out.split("|") + [""] * 5)[:6]
+    return {"status": status, "ours": label == name, "release": rel, "trial": trial, "id": cid.strip()[:12], "cards": cards.strip()}
 
 
 def health(port, timeout=3):
@@ -190,11 +192,20 @@ def health(port, timeout=3):
         return False, False, str(e)
 
 
-def start(name, rel=None, mock=False, replace=False, wait=True, force=False, restart=None, gpus=None, context=None, parallel=None):
+def start(name, rel=None, mock=False, replace=False, wait=True, force=False, restart=None, gpus=None, context=None, parallel=None,
+          settings=(), trial=None, notes=None):
+    """settings: name=value words of ./kit tune, written into the config.  trial: a config to run in place of the
+    instance's own, which stays as it is.  notes: a list that gets what the engine could not do as asked."""
     cfg, kit = instance(name)
     if gpus:
         set_cards(cfg, kit, gpus)
     set_size(cfg, context, parallel)
+    changes = []
+    if settings:
+        from . import tune
+        changes = tune.change(cfg, settings, tune.recipe_config(name, kit), rel or kit.get("release") or "", force)
+    if trial is not None:
+        cfg = trial
     rel = rel or kit.get("release") or release_name()
     geometry = kit.get("geometry")
     rdir = build.need_release(rel, None if mock else geometry)
@@ -226,18 +237,32 @@ def start(name, rel=None, mock=False, replace=False, wait=True, force=False, res
             if not [1 for _i, used, _t in cards_in_use(host_gpus) if used > BUSY_MIB]:
                 break
             time.sleep(1)
-        if gpus or context or parallel:
+        if trial is not None:
+            os.makedirs(trial_path(""), exist_ok=True)
+            write_json(trial_path(name + ".json"), cfg)
+        elif gpus or context or parallel or changes:
+            if changes:
+                shutil.copy2(config_path(name), config_path(name)[:-5] + ".before-tune")
             write_json(config_path(name), cfg)
             write_json(config_path(name)[:-5] + ".kit.json", kit)
+        for line in changes:
+            say("  " + line)
         seen = dict((p, os.path.getsize(p)) for _label, p in engine_logs(name, cfg))
-        launch(name, rel, mock, restart or kit.get("restart") or site("KIT_RESTART", "no"), port, host_gpus, cards, rdir, image)
+        launch(name, rel, mock, "no" if trial is not None else restart or kit.get("restart") or site("KIT_RESTART", "no"),
+               port, host_gpus, cards, rdir, image, trial is not None, cfg)
     say("  server log: %s\n  engine log: %s" % (data_dir("logs", name + ".server.log"), str(cfg.get("log", "")).replace("/data", data_dir(), 1)))
     if not wait:
         return 0
     rc = ready(name, cfg, port, mock)
     if rc == 0:
-        fell_short(name, cfg, seen)
+        short = fell_short(name, cfg, seen)
+        if notes is not None:
+            notes += short
     return rc
+
+
+def trial_path(name):
+    return data_dir("configs", ".trial", name)
 
 
 def engine_logs(name, cfg):
@@ -251,21 +276,27 @@ def engine_logs(name, cfg):
 def fell_short(name, cfg, seen):
     """What the engine could not do as asked.  It serves all the same and says it only in its log: fewer requests at
     once than asked, or experts that stay on one card."""
+    found = []
     for label, p in engine_logs(name, cfg):
         with open(p, errors="replace") as f:
             f.seek(seen.get(p, 0) if seen.get(p, 0) <= os.path.getsize(p) else 0)
             for line in f:
-                if re.search(r"WARNING: --(batch|max-context) |STRATA_MOE_SPLIT: .*keep their experts on one card", line):
-                    say("  note, %s: %s" % (label, line.strip()[:400]))
+                if re.search(r"WARNING: --(batch|max-context) |STRATA_MOE_SPLIT: .*keep their experts on one card"
+                             r"|--pipeline-windows \d is off: ", line):
+                    found.append("%s: %s" % (label, line.strip()[:400]))
+                    say("  note, " + found[-1])
+    return found
 
 
-def launch(name, rel, mock, restart, port, host_gpus, cards, rdir, image):
+def launch(name, rel, mock, restart, port, host_gpus, cards, rdir, image, trial=False, cfg=None):
+    from .tune import digest
     log = "/data/logs/%s.server.log" % name
-    inner = "cd /release/terminal && exec python serve/server.py --engine %s --config /data/configs/%s.json --port %d >> %s 2>&1" % (
-        "mock" if mock else "strata", name, port, log)
+    inner = "cd /release/terminal && exec python serve/server.py --engine %s --config /data/configs/%s%s.json --port %d >> %s 2>&1" % (
+        "mock" if mock else "strata", ".trial/" if trial else "", name, port, log)
     cmd = [podman(), "run", "-d", "--name", cname(name), "--network", "host", "--security-opt", "label=disable",
            "--restart", restart, "--label", "%s=%s" % (LABEL, name), "--label", "strata-a16.release=%s" % rel,
-           "--label", "%s=%s" % (CARDS, ",".join(str(g) for g in host_gpus) or "none"),
+           "--label", "%s=%s" % (CARDS, ",".join(str(g) for g in host_gpus) or "none")] + (["--label", TRIAL + "=1"] if trial else []) + [
+           "--label", "%s=%s" % (SETTINGS, digest(cfg or {})),
            "-v", "%s:/release:ro" % rdir, "-v", "%s:/models:ro" % models_dir(), "-v", "%s:/data" % data_dir(),
            "-e", "PYTHONDONTWRITEBYTECODE=1"] + cards + [image, "sh", "-c", inner]
     run(cmd, capture=True)
@@ -399,13 +430,15 @@ def own_files(name):
             with open(config_path(other), errors="replace") as f:
                 others += f.read()
     n, found = re.escape(name), []
-    for folder, pattern in (("logs", n + r"\.(server|engine|engine\.r\d+)\.log"), ("profiles", n + r"(-r\d+)?-measured\.bin")):
+    for folder, pattern in (("logs", n + r"\.(server|restore|engine|engine\.r\d+)\.log"), ("profiles", n + r"(-r\d+)?-measured\.bin")):
         for f in sorted(os.listdir(data_dir(folder)) if os.path.isdir(data_dir(folder)) else []):
             if re.match(pattern + r"\Z", f) and "/%s/%s\"" % (folder, f) not in others:
                 found.append(data_dir(folder, f))
-    for end in (".tool-media", ".shared-settings.json", ".before-switches", ".json.bak", ".json.tmp", ".json.part", ".kit.json.part",
+    for end in (".tool-media", ".shared-settings.json", ".before-switches", ".before-tune", ".json.bak", ".json.tmp", ".json.part", ".kit.json.part",
                 ".kit.json", ".json"):
         found.append(data_dir("configs", name + end))
+        if end in (".tool-media", ".shared-settings.json", ".json.bak", ".json"):
+            found.append(trial_path(name + end))
     return [p for p in found if os.path.lexists(p)]
 
 
@@ -433,7 +466,7 @@ def delete(name, dry=False):
         if not dry:
             shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
         say("%s %s" % ("would delete" if dry else "deleted", p))
-    say("%s. The model, its prepared files, the releases and the results of rounds stay." % (
+    say("%s. The model, its prepared files, the releases and the results of rounds and speed tests stay." % (
         "Nothing was deleted: this was a dry run" if dry else "The instance %s is gone" % name))
     return 0
 
@@ -462,6 +495,8 @@ def main(argv):
                                   "cards, for example 3, 1,2,3 or for a router 3+0,1,2")
     s.add_argument("--context", help="give the instance another context from now on: tokens for each request, for example 128k")
     s.add_argument("--parallel", type=int, help="give it another number of requests at once from now on (a router: in each engine)")
+    s.add_argument("--set", dest="settings", action="append", default=[], metavar="NAME=VALUE",
+                   help="change an engine setting from now on, as ./kit tune does (may be given more than once)")
     s.add_argument("--restart", help="podman's restart rule: no (default), on-failure:3, unless-stopped")
     for w in ("stop", "logs"):
         p = sub.add_parser(w)
@@ -479,7 +514,8 @@ def main(argv):
     if a.what == "plan":
         return plan(a.instance, a.release)
     if a.what == "start":
-        return start(a.instance, a.release, a.mock, a.replace, not a.no_wait, a.force, a.restart, a.gpus, a.context, a.parallel)
+        return start(a.instance, a.release, a.mock, a.replace, not a.no_wait, a.force, a.restart, a.gpus, a.context, a.parallel,
+                     a.settings)
     if a.what == "stop":
         return stop(a.instance)
     if a.what == "delete":

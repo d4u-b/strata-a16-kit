@@ -424,6 +424,7 @@ def make_server(a):
     name = "sync-from-server-%s" % datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     dest = sync_dir(name)
     os.makedirs(dest)
+    dirty = git(ROOT, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
     try:
         run(["git", "-C", ROOT, "bundle", "create", os.path.join(dest, "kit.bundle"), branch], capture=True)
         h = have()
@@ -438,11 +439,18 @@ def make_server(a):
                 t.add(os.path.join(rdir, n), arcname="rounds/" + n)
             if os.path.isdir(cdir):
                 t.add(cdir, arcname="configs")
+            if os.path.isdir(data_dir("speed")):
+                t.add(data_dir("speed"), arcname="speed")
+            if dirty:
+                edits = os.path.join(dest, "kit-edits.diff")
+                with open(edits, "wb") as f:
+                    subprocess.check_call(["git", "-C", ROOT, "diff", "--binary", "--ignore-submodules=all", "HEAD"], stdout=f)
+                t.add(edits, arcname="kit-edits.diff")
+                os.remove(edits)
         doc = subprocess.run([sys.executable, os.path.join(ROOT, "kit"), "doctor"], stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, universal_newlines=True)
         with open(os.path.join(dest, "doctor.txt"), "w") as f:
             f.write(doc.stdout)
-        dirty = git(ROOT, "status", "--porcelain", "--untracked-files=no")
         write_json(os.path.join(dest, "SYNC.json"), {"format": 1, "from": "server", "name": name, "made": now(), "kit_branch": branch,
                                                     "kit_commit": head, "rounds": pick, "uncommitted": bool(dirty)})
         names = write_sums(dest)
@@ -456,10 +464,10 @@ def make_server(a):
     write_json(sent_path, sorted(set(sent) | set(pick)))
     say("this file tells the laptop what is here: kit %s, Strata %s, %d image(s), %d release(s)"
         % (head[:12], h["pin"][:12] or "none", len(h["images"]), len(h["releases"])))
-    say("and carries: %d round(s) of results%s, the run configs, ./kit doctor's report"
+    say("and carries: %d round(s) of results%s, the speed tests, the run configs, ./kit doctor's report"
         % (len(pick), " (%s)" % ", ".join(pick) if pick else ""))
     if dirty:
-        say("  note: the kit here has changes that are not committed. They are not in the file: commit them first to carry them.")
+        say("  note: the kit here has edits that are not committed. They travel as kit-edits.diff.")
     for n in names:
         say("  %10.2f MB  %s" % (os.path.getsize(os.path.join(dest, n)) / 1e6, n))
     shutil.rmtree(dest)
@@ -486,8 +494,15 @@ def kit_step(folder, info, strict):
             raise Stop(text + "\n  Nothing was changed. Then apply the file again.")
         say("note: " + text)
         return False
-    if git(ROOT, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"):
-        raise Stop("this kit has changes that are not committed: commit or undo them first (git status). Nothing was changed.")
+    edited = [f for f in git(ROOT, "diff", "--name-only", "--ignore-submodules=all", "HEAD").splitlines() if f]
+    if edited:
+        # An edit made here that the file brings too (the same content) is no conflict: the commit replaces it.
+        other = [f for f in edited if run(["git", "-C", ROOT, "diff", "--quiet", "refs/kit/incoming", "--", f], check=False) != 0]
+        if other:
+            raise Stop("these files of the kit were edited here and are not committed: %s\n  Nothing was changed. To keep a copy of the edits "
+                       "and then take the file's version:\n    git diff > my-edits.diff && git checkout -- %s\n  Then apply the file again."
+                       % (", ".join(other), " ".join(other)))
+        run(["git", "-C", ROOT, "checkout", "-q", "HEAD", "--"] + edited, capture=True)
     run(["git", "-C", ROOT, "merge", "-q", "--ff-only", "refs/kit/incoming"], capture=True)
     say("the kit is now at %s (was %s)" % (theirs[:12], head[:12]))
     return True
@@ -711,7 +726,8 @@ def apply_laptop(folder, info):
     show_state(peer_state(load_peer()))
     say("results: %d file(s) in %s  (rounds: %s)" % (n, into, ", ".join(info.get("rounds") or []) or "none new"))
     if info.get("uncommitted"):
-        say("note: the kit on the server has changes that are not committed; they did not travel")
+        edits = os.path.join(into, "kit-edits.diff")
+        say("note: the kit on the server has edits that are not committed%s" % (": " + edits if os.path.exists(edits) else "; they did not travel"))
     say("Next:  ./kit sync status   shows what a sync to the server would carry now")
     return 0
 

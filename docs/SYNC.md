@@ -43,11 +43,21 @@ When that is not true (a file never arrived), or when you are not sure, ask the 
 ```
 
 Carry it to the laptop, and there `./kit sync apply <file>`. The note now holds exactly what the server has. The
-same file brings the results of new rounds, the run configs and the doctor's report into `out/from-server/<name>/`.
+same file brings the results of new rounds, the speed tests, the run configs, the doctor's report and edits made to the
+kit there that are not committed (`kit-edits.diff`) into `out/from-server/<name>/`.
 That folder holds the server's paths: `out/` is not in git, keep it that way.
 
 `./kit sync forget` drops the note of what was sent. `./kit sync forget --all` also drops what the server told: the
 next sync carries everything.
+
+## When the server's kit was edited
+
+A kit file that was changed on the server and not committed stops an apply, so that no edit is lost. When the sync brings
+the very same content, it goes on. Otherwise it names the files; keep a copy and take the sync's version:
+
+```sh
+git diff > my-edits.diff && git checkout -- <the files>
+```
 
 ## When a file does not fit
 

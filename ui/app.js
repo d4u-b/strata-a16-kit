@@ -44,7 +44,7 @@
   let L = { instances: [], cards: [], tasks: [] };
   let view = 'overview';
   let liveFns = [];
-  const VIEWS = [['overview', 'Overview'], ['serve', 'Serve'], ['models', 'Models'], ['build', 'Build'],
+  const VIEWS = [['overview', 'Overview'], ['serve', 'Serve'], ['tune', 'Tune'], ['models', 'Models'], ['build', 'Build'],
     ['sync', 'Sync'], ['measure', 'Measure'], ['tasks', 'Tasks']];
 
   const num = (n) => Number(n).toLocaleString('en-US');
@@ -195,8 +195,7 @@
     afterTask();
   }
   async function afterTask() {
-    try { await loadState(); } catch (e) { fail(e); }
-    await loadLive();
+    try { await Promise.all([loadState(), loadLive()]); } catch (e) { fail(e); }
     render();
   }
 
@@ -345,8 +344,8 @@
       if (err(L.instances)) { insts.replaceChildren(errNote(err(L.instances))); return; }
       const rows = list(L.instances);
       if (!rows.length) { insts.replaceChildren(h('p', { class: 'note' }, 'No config yet. Make one under Serve.')); return; }
-      insts.replaceChildren(table(['Instance', 'State', 'What it is'], rows.map((i) => h('tr', null,
-        h('td', null, h('strong', null, i.name)), h('td', null, instPill(i)), h('td', { class: 'muted' }, instLine(i))))));
+      insts.replaceChildren(table(['Instance', 'State', 'Now', 'What it is'], rows.map((i) => h('tr', null,
+        h('td', null, h('strong', null, i.name)), h('td', null, instPill(i)), h('td', { class: 'num' }, nowText(i) || '–'), h('td', { class: 'muted' }, instLine(i))))));
     });
     return [head('Overview', 'What is on this machine and what runs. Every button on these pages runs one ./kit command and shows its output below.'),
       card('This machine', null, facts, h('div', { class: 'row' }, button('Check this machine', () => go('doctor'), 'primary'),
@@ -398,18 +397,21 @@
         fillCards(cardSel, list(i.sizes), i.cards, n);
         const line = h('div', { class: 'note' }, instLine(i));
         st._line = line;
+        const setLine = h('div', { class: 'note' });
+        st._set = setLine;
         const del = button('Delete', () => go('serve.delete', { instance: n }, ['Delete ' + n + '?',
           'Its config (with your changes to it), its logs and its measured profile are deleted. This cannot be undone. The model, its prepared files and the results of rounds stay.', 'Delete it']), 'danger');
         st._del = del;
         return h('div', { class: 'inst' },
           h('div', { class: 'row' }, h('span', { class: 'name' }, n), st, runs),
-          line,
+          line, setLine,
           h('div', { class: 'row cards' }, h('label', { class: 'row' }, h('span', { class: 'muted' }, 'Cards'), cardSel),
             h('label', { class: 'row' }, h('span', { class: 'muted' }, 'Context'), ctxSel),
             h('label', { class: 'row' }, h('span', { class: 'muted' }, i.engines > 1 ? 'At once, each engine' : 'Requests at once'), parSel)),
           sizeLine,
           h('div', { class: 'row' }, button('Start', start, 'primary'),
             button('Stop', () => go('serve.stop', { instance: n }, ['Stop ' + n + '?', 'Requests that are running are cut off. The config, the logs and the prepared files stay.', 'Stop it']), 'danger'),
+            button('Tune', () => { T.inst = n; T.data = null; T.req = null; T.edits = {}; T.own = ''; T.tries = []; T.bad = ''; show('tune'); }),
             button('Plan', () => go('serve.plan', { instance: n, release: val('s-release-' + n) })),
             button('Logs', () => go('serve.logs', { instance: n, n: 200 })), del),
           h('details', null, h('summary', null, 'Start options'),
@@ -434,10 +436,12 @@
         st._cards = i.cards;
         fillCards(st._sel, list(i.sizes), chosen, i.name);
         st._line.textContent = instLine(i);
+        const diff = list(i.changes);
+        st._set.textContent = (i.trial ? 'Runs with settings on trial now. ' : i.stale ? 'Its settings were changed after it was started: they count after a restart. ' : '') + (diff.length ? 'Not as the recipe: ' + diff.join(', ') : '');
         st._sizes(i);
         st._del.disabled = !(i.state === 'none' || i.state === 'stopped');
         st._del.title = st._del.disabled ? 'It runs. Stop it first.' : '';
-        st._runs.textContent = i.status ? i.status + (i.runs ? ', release ' + i.runs : '') : '';
+        st._runs.textContent = [i.status ? i.status + (i.runs ? ', release ' + i.runs : '') : '', nowText(i)].filter(Boolean).join('  ·  ');
       }
     });
 
@@ -714,6 +718,369 @@
       card('Results', 'under the data folder', results)];
   }
 
+  // ---------------------------------------------------------------- Tune
+  // What is being edited stays here while the page draws itself again: T.edits holds the settings changed on the page
+  // and not yet written, T.tries the changes to test, each a list of name=value words.
+  const T = { inst: '', data: null, error: '', edits: {}, own: '', tries: [], open: {}, all: false, req: null, reqError: '', base: {},
+    only: { one: true, long: true, two: true }, rounds: 2, long: 80000, label: '', noBase: false, mock: false, vary: 'spec', varyText: '' };
+  const VERDICT = { better: 'faster here', 'no gain': 'no gain here', worse: 'slower here', mixed: 'mixed', measured: 'measured', 'in use': 'in use',
+    'not measured': 'not measured here', risk: 'costs quality' };
+  const tuning = () => (S && S.tuning && !S.tuning.error ? S.tuning : { settings: [], groups: [], suggested: [], layers: 40 });
+  const setOf = (id) => tuning().settings.find((s) => s.id === id);
+  const rowOf = (id) => (T.data ? T.data.rows.find((r) => r.id === id) : null);
+  const fmt1 = (x) => (x === null || x === undefined ? '–' : Number(x).toFixed(1));
+
+  function layersOf(value, cards) {                // '12,24,36' -> [12, 12, 12, 4]; null for automatic
+    if (!value || !/^[0-9]+(,[0-9]+)*$/.test(value)) return null;
+    const cuts = [0, ...value.split(',').map(Number), tuning().layers];
+    const each = cuts.slice(1).map((x, i) => x - cuts[i]);
+    return each.length === cards ? each : null;
+  }
+  function showValue(s, v, cards) {                 // a value as a person reads it
+    if (v === null || v === undefined || v === '') return 'not set (' + s.default + ')';
+    if (s.type === 'layers') { const l = layersOf(v, cards); return l ? l.join('/') : 'automatic'; }
+    if (s.type === 'context') return ctxK(v);
+    const one = (x) => (s.type === 'switch' ? { 1: 'on', 0: 'off' }[x] || x : ((s.values || []).find((c) => c[0] === x) || [x, x])[1]);
+    return String(v).split(' | ').map(one).join(' | ');
+  }
+  const cardsOf = () => (T.data ? Math.max(...T.data.cards) : 1);
+  const word = (id, v) => id + '=' + (v === null || v === '' ? 'default' : v);
+  const ownWords = () => T.own.split(/[\s]+/).filter(Boolean);
+  const editWords = () => Object.entries(T.edits).map(([id, v]) => word(id, v)).concat(ownWords());
+  function wordText(w) {                            // 'spec=4' -> 'spec 4'
+    const at = w.indexOf('=');
+    const s = setOf(w.slice(0, at));
+    const v = w.slice(at + 1);
+    return s ? s.name + ': ' + (v === 'default' ? 'not set' : showValue(s, s.type === 'layers' && v.includes('/') ? v.split('/').map(Number).reduce((a, x) => [...a, (a[a.length - 1] || 0) + x], []).slice(0, -1).join(',') : v, cardsOf())) : w;
+  }
+
+  async function loadTune() {
+    if (!T.inst) return false;
+    const inst = T.inst;
+    let d;
+    try { d = await call('GET', '/api/tune?instance=' + encodeURIComponent(inst)); T.error = ''; } catch (e) { T.error = e.message; T.data = null; return true; }
+    if (inst !== T.inst) return false;
+    const changed = JSON.stringify(d) !== JSON.stringify(T.data);
+    T.data = d;
+    for (const [id, v] of Object.entries(T.edits)) { const r = rowOf(id); if (!r || r.off || (r.now === null ? '' : r.now) === (v === null ? '' : v)) delete T.edits[id]; }
+    return changed;
+  }
+
+  function control(s, r, cards, changed) {         // one setting's input; it writes T.edits
+    const now = r.now === null ? '' : r.now;
+    const cur = s.id in T.edits ? (T.edits[s.id] === null ? '' : T.edits[s.id]) : now;
+    const put = (v) => { if (v === now) delete T.edits[s.id]; else T.edits[s.id] = v === '' ? null : v; changed(); };
+    const label = { 'aria-label': s.name };
+    if (s.type === 'layers') {
+      const each = layersOf(cur, cards);
+      const auto = h('input', { type: 'checkbox', checked: !each });
+      const even = Array.from({ length: cards }, (_, i) => Math.floor(tuning().layers / cards) + (i < tuning().layers % cards ? 1 : 0));
+      const boxes = (each || even).map((n, i) => h('input', { type: 'number', min: '1', max: String(tuning().layers - cards + 1), value: String(n), disabled: !each, 'aria-label': 'Layers on card ' + (i + 1) + ' of ' + cards }));
+      const sum = h('span', { class: 'note' });
+      const read = () => {
+        const n = boxes.map((b) => Number(b.value));
+        const total = n.reduce((a, b) => a + b, 0);
+        const good = auto.checked || (total === tuning().layers && n.every((x) => Number.isInteger(x) && x > 0));
+        sum.textContent = auto.checked ? '' : total + ' of ' + tuning().layers + (good ? '' : ': must add up to ' + tuning().layers);
+        sum.className = 'note' + (good ? '' : ' error-note');
+        T.bad = good ? '' : 'The layers on the cards must add up to ' + tuning().layers + '.';
+        for (const b of boxes) b.disabled = auto.checked;
+        if (good) put(auto.checked ? 'auto' : n.slice(0, -1).reduce((a, x) => [...a, (a[a.length - 1] || 0) + x], []).join(',')); else changed();
+      };
+      auto.onchange = read;
+      for (const b of boxes) b.oninput = read;
+      sum.textContent = each ? each.reduce((a, b) => a + b, 0) + ' of ' + tuning().layers : '';
+      return h('div', { class: 'layers' }, h('label', { class: 'check' }, auto, h('span', null, 'Automatic')), h('div', { class: 'row' }, boxes), sum);
+    }
+    if (s.type === 'switch' || s.type === 'choice' || s.type === 'context') {
+      const opts = s.type === 'switch' ? [['1', 'on'], ['0', 'off']] : s.type === 'choice' ? s.values : CONTEXTS.map((c) => [String(c), ctxK(c) + ' tokens']);
+      const all = (['mtp', 'context'].includes(s.id) ? [] : [['', 'not set (' + s.default + ')']]).concat(opts);
+      if (!all.some((o) => o[0] === cur)) all.push([cur, showValue(s, cur, cards)]);      // a value put in by hand, or a router's two
+      const sel = h('select', label, all.map(([v, t]) => h('option', { value: v }, t)));
+      sel.value = cur;
+      sel.onchange = () => put(sel.value);
+      return sel;
+    }
+    const dl = h('datalist', { id: 'dl-' + s.id }, list(s.try).map((v) => h('option', { value: v })));
+    const isNum = (s.type === 'int' || s.type === 'num') && !/\|/.test(cur);
+    const inp = h('input', Object.assign({ type: isNum ? 'number' : 'text', value: cur, placeholder: 'not set (' + s.default + ')', list: 'dl-' + s.id }, label,
+      isNum ? { min: String(s.min), max: String(s.max), step: s.type === 'int' ? '1' : 'any' } : {}));
+    inp.oninput = () => { if (inp.validity.valid) put(inp.value.trim()); };
+    return h('span', null, inp, dl);
+  }
+
+  function settingRow(s, r, cards, onchange) {
+    const mark = h('div', { class: 'was' });
+    const line = h('div', { class: 'set' });
+    const show1 = () => {
+      const edited = s.id in T.edits;
+      line.classList.toggle('edited', edited);
+      const bits = [];
+      if (edited) bits.push('was ' + showValue(s, r.now, cards));
+      if (r.changed) bits.push('recipe: ' + showValue(s, r.recipe, cards));
+      const back = r.changed && !edited && !/\|/.test(r.recipe || '') ? h('button', { type: 'button', class: 'link', onclick: () => { T.edits[s.id] = r.recipe; drawTune(); } }, 'take it back') : null;
+      const undo = edited ? h('button', { type: 'button', class: 'link', onclick: () => { delete T.edits[s.id]; T.bad = ''; drawTune(); } }, 'undo') : null;
+      mark.replaceChildren(...[bits.join(' · '), bits.length ? ' ' : '', undo || back].filter(Boolean).map((x) => (x.nodeType ? x : document.createTextNode(x))));
+    };
+    line.append(h('div', { class: 'what' }, h('div', null, h('strong', null, s.name), h('code', { class: 'id' }, s.id), s.live ? h('span', { class: 'chip', title: 'Each request can carry it, so a test needs no restart of the engine.' }, 'tested without a restart') : null,
+      s.text ? h('span', { class: 'chip', title: 'Rounding changes, so the same question gets another text.' }, 'changes the text') : null), h('p', { class: 'note' }, s.what),
+    r.off ? h('p', { class: 'note' }, 'Does nothing here: ' + r.off + '.') : null),
+    h('div', { class: 'ctl' }, r.off ? h('span', { class: 'muted' }, showValue(s, r.now, cards)) : control(s, r, cards, () => { show1(); onchange(); }), mark),
+    h('div', { class: 'seen' }, h('span', { class: 'verdict' }, VERDICT[s.verdict] || s.verdict), h('p', { class: 'note' }, s.a16)));
+    show1();
+    return line;
+  }
+
+  const liveInst = () => list(L.instances).find((x) => x.name === T.inst);
+
+  function settingsCard() {
+    const d = T.data;
+    const cards = cardsOf();
+    const bar = h('div', { class: 'savebar' });
+    const showBar = () => {
+      const i = liveInst();
+      const runs = i && i.state !== 'none' && i.state !== 'stopped';
+      const words = editWords();
+      bar.hidden = !words.length && !T.bad;
+      const restart = ['Restart ' + T.inst + ' with these settings?', 'The engine loads the model again, and requests that are running are cut off.', 'Save and restart'];
+      bar.replaceChildren(h('div', { class: 'grow' }, h('strong', null, T.bad ? 'Not complete' : words.length + (words.length === 1 ? ' change' : ' changes') + ' not saved'),
+        h('div', { class: 'note' }, T.bad || words.map(wordText).join(' · '))),
+      h('div', { class: 'row' }, button('Test first', () => { runSpeed([words.join(' ')]); }, 'primary'),
+        button('Add to the tests', () => { addTry(words); }),
+        button(runs ? 'Save and restart' : 'Save and start', () => go('serve.start', { instance: T.inst, set: words, replace: runs }, runs ? restart : null)),
+        button('Save', () => go('tune', { instance: T.inst, set: words })),
+        button('Undo all', () => { T.edits = {}; T.own = ''; T.bad = ''; drawTune(); })));
+      if (T.bad) for (const b of bar.querySelectorAll('button')) if (b.textContent !== 'Undo all') b.disabled = true;
+    };
+    const off = d.rows.filter((r) => r.off).length;
+    const groups = tuning().groups.map((g) => {
+      const mine = tuning().settings.filter((s) => s.group === g.id).map((s) => [s, rowOf(s.id)]).filter(([, r]) => r && (T.all || !r.off));
+      if (!mine.length) return null;
+      const n = mine.filter(([, r]) => r.changed).length;
+      const det = h('details', { class: 'group', open: !!T.open[g.id] }, h('summary', null, h('strong', null, g.name), h('span', { class: 'muted' }, '  ' + mine.length + (n ? ' · ' + n + ' not as the recipe' : '')), h('span', { class: 'note about' }, g.about)), mine.map(([s, r]) => settingRow(s, r, cards, showBar)));
+      det.ontoggle = () => { T.open[g.id] = det.open; };
+      return det;
+    });
+    const ownIn = h('input', { type: 'text', class: 'wide', value: T.own, placeholder: 'STRATA_NAME=value   --flag=value', 'aria-label': 'Other switches' });
+    ownIn.oninput = () => { T.own = ownIn.value.trim(); showBar(); };
+    const have = Object.entries(d.own);
+    const more = h('details', { class: 'group', open: !!T.open.own }, h('summary', null, h('strong', null, 'Any other switch'), h('span', { class: 'muted' }, '  by its own name')),
+      h('p', { class: 'note' }, "Strata has about 2,000 switches; the ones above are those that matter for speed on this machine. Another one goes here by its own name, several parted by spaces. NAME=default takes one out. The kit refuses a name the release does not know."),
+      h('div', { class: 'row' }, ownIn), have.length ? h('p', { class: 'note' }, 'In the config: ', have.map(([k, v], i) => [i ? ', ' : '', h('code', null, v === '' ? k : k + '=' + v)])) : null);
+    more.ontoggle = () => { T.open.own = more.open; };
+    const all = h('input', { type: 'checkbox', checked: T.all, onchange: () => { T.all = all.checked; drawTune(); } });
+    showBar();
+    liveFns.push(showBar);
+    return card('Settings', d.recipe ? 'changes against the recipe are marked' : 'the kit did not write this config from a recipe',
+      d.recipe && d.changes.length ? h('p', null, h('span', { class: 'muted' }, 'Not as the recipe: '), d.changes.join(' · '), '  ', button("Back to the recipe's", () => go('tune', { instance: T.inst, recipe: true },
+        ["Give " + T.inst + " the recipe's settings?", 'A copy of the config is kept. It counts from the next start.', 'Change them']), 'small')) : d.recipe ? h('p', { class: 'note' }, 'Every setting is as the recipe has it.') : null,
+      h('div', null, groups, more), off ? h('label', { class: 'check note' }, all, h('span', null, off === 1 ? 'Also show the one setting that does nothing for this instance' : 'Also show the ' + off + ' settings that do nothing for this instance')) : null, bar);
+  }
+
+  // ---- tests
+  function addTry(words) {
+    const t = words.join(' ');
+    if (t && !T.tries.includes(t)) T.tries.push(t);
+    drawTune();
+  }
+  function secondsOf() {                            // about how long one test takes, from the last one's speeds
+    const r = (list(T.data && T.data.tests).slice().reverse().find((x) => x.results && x.results.one) || {}).results || {};
+    const one = Math.max(5, r.one || 60);
+    return 8 + (T.only.one ? T.rounds * 1200 / one : 0) + (T.only.long ? T.long / Math.max(200, r.read || 2000) + 1500 / Math.max(5, r.long || one) : 0) + (T.only.two ? 900 / one : 0);
+  }
+  function needsRestart(t) { return t.split(' ').some((w) => { const s = setOf(w.split('=')[0]); return !s || !s.live || w.endsWith('=default'); }); }
+  function runSpeed(tries) {
+    const only = Object.keys(T.only).filter((k) => T.only[k]);
+    if (!only.length) { fail(new Error('Choose at least one test.')); return; }
+    const i = liveInst();
+    const up = i && i.state === 'loaded';
+    const restart = tries.some(needsRestart) || !up;
+    const p = { instance: T.inst, only, rounds: T.rounds, long_tokens: T.long, label: tries.length ? '' : T.label, tries, no_base: tries.length ? T.noBase : false, mock: T.mock };
+    go('speed', p, tries.length && restart ? ['Test ' + tries.length + (tries.length === 1 ? ' change' : ' changes') + ' on ' + T.inst + '?',
+      (up ? 'The engine is restarted for each change, and once more at the end with its own settings. Requests of others are cut off. ' : 'It does not run now: it is started for the tests and stopped at the end. ') +
+      'The config stays as it is.', 'Test'] : null);
+  }
+  function testCard() {
+    const d = T.data;
+    const i = liveInst();
+    const chk = (k, text) => { const c = h('input', { type: 'checkbox', checked: T.only[k], onchange: () => { T.only[k] = c.checked; say1(); } }); return h('label', { class: 'check' }, c, h('span', null, text)); };
+    const pickNum = (vals, cur, text, set) => { const s = h('select', null, vals.map((v) => h('option', { value: String(v) }, text(v)))); s.value = String(cur); s.onchange = () => { set(Number(s.value)); say1(); }; return s; };
+    const said = h('span', { class: 'note' });
+    const runBtn = button('', () => runSpeed(T.tries), 'primary');
+    const say1 = () => {
+      const x = liveInst();
+      const up = x && x.state === 'loaded';
+      const n = T.tries.length;
+      const tests = n + (n && T.noBase ? 0 : 1);
+      const starts = T.tries.filter(needsRestart).length;
+      runBtn.textContent = n ? (T.noBase ? 'Test ' : 'Test it as it runs, then ') + n + (n === 1 ? ' change' : ' changes') : 'Test it as it runs';
+      runBtn.disabled = !n && !up;
+      said.textContent = (!n && !up ? 'It does not run. Start it under Serve, or add changes to try. ' : '') + 'About ' + Math.max(1, Math.round(tests * secondsOf() / 60)) + ' min of requests' +
+        (starts ? ' and ' + (starts + 1) + ' starts of the engine.' : '.') + ' Others should not use it meanwhile.';
+    };
+    const vs = h('select', { 'aria-label': 'Setting to vary' }, tuning().settings.filter((s) => { const r = rowOf(s.id); return r && !r.off; }).map((s) => h('option', { value: s.id }, s.name)));
+    if (Array.from(vs.options).some((o) => o.value === T.vary)) vs.value = T.vary;
+    const vt = h('input', { type: 'text', 'aria-label': 'Values to try', placeholder: 'values, parted by spaces' });
+    const usual = () => {
+      const s = setOf(vs.value);
+      if (!s) return '';
+      const now = showValue(s, rowOf(s.id).now, cardsOf());
+      const all = s.type === 'switch' ? ['on', 'off'] : s.type === 'layers' ? (cardsOf() === 4 ? s.try : ['auto']) : s.try || (s.values || []).map((v) => v[0]);
+      return all.filter((v) => v !== rowOf(s.id).now && v !== now).join(' ');
+    };
+    vt.value = T.varyText || usual();
+    vs.onchange = () => { T.vary = vs.value; T.varyText = ''; vt.value = usual(); };
+    vt.oninput = () => { T.varyText = vt.value; };
+    const addVary = () => { for (const v of vt.value.split(/\s+/).filter(Boolean)) { const t = vs.value + '=' + v; if (!T.tries.includes(t)) T.tries.push(t); } drawTune(); };
+    const fits = (g) => Object.keys(g.set).every((id) => { const r = rowOf(id); return r && !r.off; }) && Object.entries(g.set).some(([id, v]) => rowOf(id).now !== v);
+    const tested = (t) => list(d.tests).some((x) => !x.mock && x.results && !x.results.error && t.split(' ').every((w) => list(x.words).includes(w)));
+    const ideas = tuning().suggested.filter(fits).map((g) => [Object.entries(g.set).map(([id, v]) => id + '=' + v).join(' '), g.why]);
+    const idea = h('details', { open: !!T.open.ideas }, h('summary', null, 'Worth trying on this instance (' + ideas.length + ')'), ideas.map(([t, why]) => h('div', { class: 'idea' },
+      button(T.tries.includes(t) ? 'Added' : 'Add', () => addTry(t.split(' ')), 'small'), h('div', null, h('div', null, t.split(' ').map(wordText).join(' · '), tested(t) ? h('span', { class: 'chip' }, 'tested, see the results') : null), h('p', { class: 'note' }, why)))));
+    idea.ontoggle = () => { T.open.ideas = idea.open; };
+    for (const b of idea.querySelectorAll('button')) if (b.textContent === 'Added') b.disabled = true;
+    const lab = h('input', { type: 'text', value: T.label, placeholder: 'a name for this test (optional)', 'aria-label': 'Name' });
+    lab.oninput = () => { T.label = lab.value; };
+    const nb = h('input', { type: 'checkbox', checked: T.noBase, onchange: () => { T.noBase = nb.checked; say1(); } });
+    const mk = h('input', { type: 'checkbox', checked: T.mock, onchange: () => { T.mock = mk.checked; } });
+    say1();
+    liveFns.push(say1);
+    return card('Speed test', 'the same questions each time, sampled with fixed seeds',
+      h('div', { class: 'row gap' }, chk('one', 'One request'), chk('long', 'Long conversation, with follow-ups'), chk('two', 'Two requests at once')),
+      h('div', { class: 'row gap' }, h('label', { class: 'row' }, h('span', { class: 'muted' }, 'Each question'), pickNum([1, 2, 3, 5], T.rounds, (v) => (v === 1 ? 'once' : v + ' times'), (v) => { T.rounds = v; })),
+        h('label', { class: 'row' }, h('span', { class: 'muted' }, 'Long conversation'), pickNum([20000, 40000, 80000, 120000], T.long, (v) => v / 1000 + 'K tokens', (v) => { T.long = v; })), lab),
+      h('h3', null, 'Changes to try'),
+      T.tries.length ? h('ul', { class: 'tries' }, T.tries.map((t) => h('li', null, h('span', null, t.split(' ').map(wordText).join(' · ')), needsRestart(t) ? null : h('span', { class: 'chip' }, 'no restart'),
+        h('button', { type: 'button', class: 'link', onclick: () => { T.tries = T.tries.filter((x) => x !== t); drawTune(); } }, 'remove'))))
+        : h('p', { class: 'note' }, 'None yet. Change a setting above and press "Add to the tests", vary one setting here, or take one of the ideas.'),
+      h('div', { class: 'row' }, h('span', { class: 'muted' }, 'Vary'), vs, vt, button('Add each value', addVary, 'small')), idea,
+      h('div', { class: 'row' }, runBtn, T.tries.length ? button('Clear the list', () => { T.tries = []; drawTune(); }) : null, said),
+      h('details', null, h('summary', null, 'Test options'), h('label', { class: 'check' }, nb, h('span', null, 'Do not test the present settings first')),
+        h('label', { class: 'check' }, mk, h('span', null, 'Mock engine: no cards, no model. Tries the page and the server only.'))),
+      i && i.trial ? h('p', { class: 'note error-note' }, 'It runs with settings on trial now. A test that is under way puts its own back at the end; if none is, start it again under Serve.') : null);
+  }
+
+  function resultsCard() {
+    const tests = list(T.data.tests);
+    if (!tests.length) return card('Results', null, h('p', { class: 'note' }, 'No test yet. Each test is kept with the settings it ran with, so you can compare them and go back.'));
+    const groups = [];
+    for (const t of tests) { const g = groups.find((x) => x.id === t.group); if (g) g.rows.push(t); else groups.push({ id: t.group, rows: [t] }); }
+    const top = {};
+    for (const k of ['one', 'long', 'two']) top[k] = Math.max(1, ...tests.map((t) => (t.results && t.results[k]) || 0));
+    const speedCell = (t, b, k) => {
+      const v = t.results[k];
+      if (v === null || v === undefined) return h('td', { class: 'num muted' }, '–');
+      const bar = h('i');
+      bar.style.width = (100 * v / top[k]).toFixed(1) + '%';
+      const was = b && b !== t && b.results && b.results[k];
+      const diff = was ? 100 * v / was - 100 : null;
+      const each = k === 'one' && t.results.one_each ? Object.entries(t.results.one_each).map(([n, x]) => n + ' ' + fmt1(x)).join(', ') : k === 'long' && t.results.long_each ? t.results.long_each.map(fmt1).join(', ') : '';
+      return h('td', { class: 'num sp', title: each }, h('div', null, h('strong', null, fmt1(v)), diff === null ? null : h('span', { class: 'muted' }, '  ' + (diff >= 0 ? '+' : '−') + Math.abs(diff).toFixed(0) + '%')), h('div', { class: 'bar' }, bar));
+    };
+    const rows = [];
+    for (const g of groups.slice().reverse()) {
+      const b = g.rows.find((t) => !t.trial) || g.rows[0];
+      rows.push(h('tr', { class: 'grp' }, h('td', { colSpan: 9 }, when(g.rows[0].time) + '  ·  ' + g.rows[0].parallel + ' at once, context ' + ctxK(g.rows[0].context) + (g.rows[0].cards && g.rows[0].cards !== 'none' ? ', card(s) ' + g.rows[0].cards : '') +
+        (g.rows[0].mock ? ', mock engine' : '') + '  ·  release ' + g.rows[0].release)));
+      for (const t of g.rows) {
+        const r = t.results || {};
+        const what = h('td', { class: 'setcol' }, t.label ? h('strong', null, t.label + '  ') : null, t.changes.length ? t.changes.join(' · ') : t.recipe ? 'as the recipe has it' : 'as its config has it', t.trial ? null : h('span', { class: 'chip' }, g.rows.length > 1 ? 'compared with this' : 'as it ran'),
+          r.text && b !== t && b.results && b.results.text ? h('span', { class: 'chip', title: 'The answers to the short questions, compared with the first test of this group.' }, r.text === b.results.text ? 'same text' : 'other text') : null,
+          list(r.notes).map((n) => h('p', { class: 'note' }, n)));
+        const acts = h('td', null, h('div', { class: 'row tight' }, r.error || t.mock ? null : button('Use', () => go('speed.use', { instance: T.inst, id: t.id }, ['Write these settings into ' + T.inst + '?', (t.changes.join(', ') || 'As the recipe has it') + '. They count from the next start.', 'Write them']), 'small'),
+          button('Remove', () => go('speed.forget', { instance: T.inst, id: t.id }), 'small')));
+        if (r.error) { rows.push(h('tr', null, what, h('td', { colSpan: 7, class: 'error-note' }, r.error), acts)); continue; }
+        const busy = list(r.busy).filter((x) => x !== null);
+        const mem = list(r.mem_mib).filter((x) => x !== null);
+        rows.push(h('tr', null, what, speedCell(t, b, 'one'), speedCell(t, b, 'long'), speedCell(t, b, 'two'), h('td', { class: 'num' }, r.read ? num(r.read) : '–'), h('td', { class: 'num' }, r.follow_ms ? (r.follow_ms / 1000).toFixed(2) + ' s' : '–'),
+          h('td', { class: 'num' }, r.kept === null || r.kept === undefined ? '–' : Math.round(r.kept) + '%'), h('td', { class: 'num', title: mem.length ? 'Most memory in use: ' + mem.map((m) => num(m) + ' MiB').join(', ') : '' }, busy.length ? busy.join(' / ') + '%' : '–'), acts));
+      }
+    }
+    return card('Results', 'newest first; percentages compare with the first test of the same run',
+      table(['Settings, against the recipe', 'One request, tok/s', 'Long, tok/s', 'Two, together', 'First read, tok/s', 'Follow-up starts after', 'Drafts kept', 'Cards busy', ''], rows),
+      h('p', { class: 'note' }, 'Two runs of the same settings can differ by a few percent. Repeat a test before you trust a small gain, and look at your own requests below.'));
+  }
+
+  function requestsCard() {
+    const box = h('div');
+    const draw = () => {
+      const i = liveInst();
+      if (!i || i.state !== 'loaded') { box.replaceChildren(h('p', { class: 'note' }, 'It does not run. When it does, the last requests of your own programs are listed here with their speeds.')); return; }
+      const rows = list(T.req && T.req.rows);
+      if (!rows.length) { box.replaceChildren(h('p', { class: 'note' }, T.req ? 'No request since it was started.' : 'Loading…')); return; }
+      const mid = (xs) => { const s = xs.filter((x) => x !== null && x !== undefined).sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : null; };
+      const big = rows.filter((r) => (r.out || 0) >= 50);
+      box.replaceChildren(h('p', null, h('span', { class: 'muted' }, 'Middle of the last ' + big.length + ' answers of 50 tokens or more:  '), h('strong', null, fmt1(mid(big.map((r) => r.tok_s))) + ' tok/s'),
+        h('span', { class: 'muted' }, '  ·  drafts kept ' + (mid(big.map((r) => r.kept)) === null ? '–' : mid(big.map((r) => r.kept)) + '%'))),
+      table(['Time', 'Prompt', 'Of it reused', 'Read, tok/s', 'Answer', 'Written, tok/s', 'Drafts kept', 'Took'], rows.slice(0, 20).map((r) => h('tr', null,
+        h('td', { class: 'num' }, when(r.time)), h('td', { class: 'num' }, r.prompt === null ? '–' : num(r.prompt)), h('td', { class: 'num' }, r.reused ? num(r.reused) : '–'), h('td', { class: 'num' }, r.read_tok_s ? num(r.read_tok_s) : '–'),
+        h('td', { class: 'num' }, r.out === null ? '–' : num(r.out)), h('td', { class: 'num' }, h('strong', null, fmt1(r.tok_s))), h('td', { class: 'num' }, r.kept === null ? '–' : r.kept + '%'), h('td', { class: 'num' }, r.took === null ? '–' : r.took + ' s')))));
+    };
+    const load = async () => {
+      const i = liveInst();
+      const inst = T.inst;
+      if (i && i.state === 'loaded') { try { const d = await call('GET', '/api/requests?instance=' + encodeURIComponent(inst)); if (inst === T.inst) T.req = d; } catch (e) { /* the next look tries again */ } }
+      draw();
+    };
+    draw();
+    liveFns.push(load);
+    return card('Requests of your programs', 'from the running server, newest first', box);
+  }
+
+  function nowText(i) {
+    if (!i.now) return '';
+    if (i.now.state === 'reading') return 'reading a prompt' + (i.now.of ? ', ' + num(i.now.read || 0) + ' of ' + num(i.now.of) : '');
+    if (i.now.running) return (i.now.tok_s ? fmt1(i.now.tok_s) + ' tok/s now' : 'writing') + (i.now.running > 1 ? ', ' + i.now.running + ' requests' : '');
+    return i.now.last ? 'idle, last answer ' + fmt1(i.now.last) + ' tok/s' : 'idle';
+  }
+
+  let tuneBox = null;
+  function drawTune() {                             // the page below the choice of the instance, from T
+    if (view !== 'tune' || !tuneBox) return;
+    const main = document.querySelector('.main');
+    const at = main.scrollTop;
+    liveFns = liveFns.filter((f) => f.stays);
+    if (T.error) tuneBox.replaceChildren(card('Settings', null, errNote(T.error)));
+    else if (!T.data) tuneBox.replaceChildren(card('Settings', null, h('p', { class: 'note' }, 'Loading…')));
+    else tuneBox.replaceChildren(settingsCard(), testCard(), resultsCard(), requestsCard());
+    main.scrollTop = at;
+  }
+  function vTune() {
+    const insts = list(L.instances);
+    const lead = head('Tune', 'Change how the engine works, test it, compare. A test of other settings never touches the config: at the end the instance runs as before. Keep what is faster.');
+    if (!insts.length) return [lead, card('Instance', null, h('p', { class: 'note' }, 'No config yet. Write one under Serve.'))];
+    if (!insts.some((i) => i.name === T.inst)) { T.inst = (insts.find((i) => i.state === 'loaded') || insts[0]).name; T.data = null; }
+    const sel = h('select', { 'aria-label': 'Instance' }, insts.map((i) => h('option', { value: i.name }, i.name)));
+    sel.value = T.inst;
+    const pillBox = h('span');
+    const line = h('div', { class: 'note' });
+    const note = h('p', { class: 'note', hidden: true });
+    const look = () => {
+      const i = liveInst();
+      if (!i) return;
+      pillBox.replaceChildren(instPill(i), h('span', { class: 'muted' }, '  ' + nowText(i)));
+      line.textContent = instLine(i);
+      begin.textContent = i.state === 'none' ? 'Start' : 'Restart with its settings';
+      note.hidden = !(i.stale || i.trial);
+      note.textContent = i.trial ? 'It runs with settings on trial.' : 'Its settings were changed after it was started. They count after a restart.';
+    };
+    const now = () => liveInst() || {};
+    const begin = button('Start', () => go('serve.start', { instance: T.inst, replace: true }, now().state === 'none' ? null
+      : ['Restart ' + T.inst + '?', 'The engine loads the model again, and requests that are running are cut off.', 'Restart']));
+    look.stays = true;
+    look();
+    tuneBox = h('div', { class: 'stack' });
+    const pickInst = (n) => { T.inst = n; T.data = null; T.req = null; T.edits = {}; T.own = ''; T.tries = []; T.bad = ''; look(); drawTune(); refresh(); };
+    const refresh = async () => { if (await loadTune()) drawTune(); tick(); };
+    sel.onchange = () => pickInst(sel.value);
+    liveFns.push(look);
+    if (T.data) drawTune();                         // (at once, so that the page keeps its place)
+    setTimeout(() => { if (!T.data) drawTune(); refresh(); }, 0);
+    return [lead, card('Instance', null, h('div', { class: 'row' }, sel, pillBox), line, note,
+      h('div', { class: 'row' }, begin,
+        button('Plan', () => go('serve.plan', { instance: T.inst })), button('Go to Serve', () => show('serve')))), tuneBox];
+  }
+
   function vTasks() {
     const box = h('div', null, h('p', { class: 'note' }, 'Loading…'));
     const fill = async () => {
@@ -730,7 +1097,7 @@
     return [head('Tasks', 'Every command this page ran, with its output. They are kept in out/ui/tasks.'), card('Recent', null, box)];
   }
 
-  const RENDER = { overview: vOverview, serve: vServe, models: vModels, build: vBuild, sync: vSync, measure: vMeasure, tasks: vTasks };
+  const RENDER = { overview: vOverview, serve: vServe, tune: vTune, models: vModels, build: vBuild, sync: vSync, measure: vMeasure, tasks: vTasks };
 
   // Keep what was typed or ticked when the page is drawn again after a task.
   function keep(fn) {
@@ -797,8 +1164,8 @@
       try { await call('POST', '/api/task/' + Con.id + '/stop'); } catch (e) { fail(e); }
     };
     window.addEventListener('hashchange', () => show(location.hash.slice(1)));
-    try { await loadState(); } catch (e) { fail(e); return; }
-    await loadLive();
+    $('view').replaceChildren(h('p', { class: 'note' }, 'Loading: asking podman, the cards and the releases…'));
+    try { await Promise.all([loadState(), loadLive()]); } catch (e) { fail(e); return; }
     show(location.hash.slice(1) || 'overview');
     setInterval(loadLive, 4000);
   }

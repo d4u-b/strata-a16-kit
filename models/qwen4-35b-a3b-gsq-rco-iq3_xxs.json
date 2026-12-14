@@ -245,7 +245,7 @@
   },
   "1gpu": {
    "cards": 1,
-   "about": "1 card, 3 requests at once, 128K context, 2000 MiB of experts on the card and the rest read from system memory. No A16 switch, the experts split neither: they divide work over the cards of one engine, and here there is one. Not measured.",
+   "about": "1 card, 3 requests at once, 128K context, 2,000 of the 10,240 experts on the card (about 2.2 GiB) and the rest computed from system memory. The switches are those of the server's own 1-card config, which its owner reports at 53 tok/s decode and 829 tok/s prefill (2026-12-14); no round of the kit measured it. By the engine's code two of them change the work of one card: STRATA_QSA_SPLIT_ATTN and STRATA_TOPK_SPLIT. The head, matrix and expert splits divide work over the cards of one engine and do nothing here.",
    "set": {
     "parallel": 3,
     "port": 8088
@@ -259,7 +259,16 @@
    },
    "env": {
     "STRATA_NO_ARENA_THP": "1",
-    "CUDA_DEVICE_ORDER": "PCI_BUS_ID"
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "STRATA_PIPED_MTP": "2",
+    "STRATA_VHEAD_BITPLANE": "0",
+    "STRATA_HEAD_SPLIT": "all",
+    "STRATA_DENSE_SPLIT": "all",
+    "STRATA_DENSE_SPLIT_BATCH": "0",
+    "STRATA_PIPED_LOOKUP": "1",
+    "STRATA_QSA_SPLIT_ATTN": "1",
+    "STRATA_TOPK_SPLIT": "1",
+    "STRATA_GU_NT512": "1"
    }
   }
  },

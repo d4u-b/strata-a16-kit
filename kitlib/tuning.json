@@ -1,0 +1,1210 @@
+{
+ "about": "The engine settings the kit can change (./kit tune, and Tune on the page). 'a16' says what was measured on the four A16 cards; figures from other cards say so. 'verdict' is that in one word. Read by kitlib/tune.py.",
+ "layers": 40,
+ "groups": [
+  {
+   "id": "cards",
+   "name": "Layers and cards",
+   "about": "How one engine divides its work over its cards. These decide the decode speed of one request."
+  },
+  {
+   "id": "kernels",
+   "name": "Attention and kernels",
+   "about": "How one card computes its part. These count on one card and on several."
+  },
+  {
+   "id": "drafts",
+   "name": "Drafts",
+   "about": "The engine guesses some tokens ahead and checks them together. A kept guess is a token for little extra time."
+  },
+  {
+   "id": "prompt",
+   "name": "Reading prompts",
+   "about": "How fast a prompt is read, mostly its first time. A follow-up reads only what is new."
+  },
+  {
+   "id": "several",
+   "name": "Several requests at once",
+   "about": "These matter only while two or more requests run."
+  },
+  {
+   "id": "memory",
+   "name": "Memory and caches",
+   "about": "What the card memory is spent on, and how much of a conversation stays ready for the next turn."
+  },
+  {
+   "id": "onecard",
+   "name": "One card",
+   "about": "For an engine on one card: part of the experts stays in system memory, and that is what limits it."
+  }
+ ],
+ "settings": [
+  {
+   "id": "layers",
+   "group": "cards",
+   "name": "Layers on each card",
+   "where": {
+    "config": "layer_split"
+   },
+   "type": "layers",
+   "what": "How many of the model's layers each card holds, for example 12/12/12/4. The last card also holds the output head and the draft layer. Automatic: the engine divides them by memory.",
+   "default": "automatic",
+   "verdict": "measured",
+   "a16": "12/12/12/4 against an even 10 a card: +28% with four requests, the same for one. 11/11/11/7 read long prompts about 12% faster.",
+   "needs": {
+    "cards": 2
+   },
+   "try": [
+    "auto",
+    "12/12/12/4",
+    "11/11/11/7"
+   ]
+  },
+  {
+   "id": "head_split",
+   "group": "cards",
+   "name": "Output head on all cards",
+   "where": {
+    "env": "STRATA_HEAD_SPLIT"
+   },
+   "type": "choice",
+   "what": "Computes the last step of a window (the score of every word) on all cards: for the model, for the draft layer, or for both.",
+   "default": "off",
+   "verdict": "better",
+   "a16": "Faster for one request and for several, same text. Both (all) is in use.",
+   "values": [
+    [
+     "all",
+     "both"
+    ],
+    [
+     "main",
+     "the model's"
+    ],
+    [
+     "draft",
+     "the draft layer's"
+    ],
+    [
+     "0",
+     "off"
+    ]
+   ],
+   "needs": {
+    "cards": 2
+   }
+  },
+  {
+   "id": "dense_split",
+   "group": "cards",
+   "name": "Large matrices on all cards",
+   "where": {
+    "env": "STRATA_DENSE_SPLIT"
+   },
+   "type": "choice",
+   "what": "Computes the layers' large matrices on all cards.",
+   "default": "off",
+   "verdict": "better",
+   "a16": "Faster for one request, same text. All against only the incoming ones: within 1%.",
+   "values": [
+    [
+     "all",
+     "all of them"
+    ],
+    [
+     "in",
+     "the incoming ones"
+    ],
+    [
+     "0",
+     "off"
+    ]
+   ],
+   "needs": {
+    "cards": 2
+   }
+  },
+  {
+   "id": "dense_split_batch",
+   "group": "cards",
+   "name": "Large matrices: also with several requests",
+   "where": {
+    "env": "STRATA_DENSE_SPLIT_BATCH"
+   },
+   "type": "switch",
+   "what": "Off: the matrices are divided only while one request runs.",
+   "default": "on",
+   "verdict": "worse",
+   "a16": "On costs 21% to 41% with several requests. Leave it off.",
+   "needs": {
+    "cards": 2,
+    "parallel": 2
+   }
+  },
+  {
+   "id": "moe_split",
+   "group": "cards",
+   "name": "Experts on all cards",
+   "where": {
+    "env": "STRATA_MOE_SPLIT"
+   },
+   "type": "switch",
+   "what": "Computes a layer's experts on all cards. Each other card holds a copy of a share, 2.0 to 2.6 GiB of memory a card.",
+   "default": "off",
+   "verdict": "better",
+   "a16": "One request +11% to +16%, same text. Several requests lose nothing.",
+   "needs": {
+    "cards": 2
+   }
+  },
+  {
+   "id": "moe_split_batch",
+   "group": "cards",
+   "name": "Experts on all cards: also with several requests",
+   "where": {
+    "env": "STRATA_MOE_SPLIT_BATCH"
+   },
+   "type": "switch",
+   "what": "On: the experts are divided for the windows of several requests too.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "needs": {
+    "cards": 2,
+    "parallel": 2
+   }
+  },
+  {
+   "id": "moe_split_spare",
+   "group": "cards",
+   "name": "Experts: spare results a card",
+   "where": {
+    "env": "STRATA_MOE_SPLIT_SPARE"
+   },
+   "type": "int",
+   "what": "How many results more than an even share another card may take over. Higher divides more evenly and copies more.",
+   "default": "2",
+   "verdict": "measured",
+   "a16": "2 beats 5 for one request. 0 and 1 were not measured.",
+   "min": 0,
+   "max": 16,
+   "needs": {
+    "cards": 2
+   },
+   "try": [
+    "0",
+    "1",
+    "2",
+    "3"
+   ]
+  },
+  {
+   "id": "commit_overlap",
+   "group": "cards",
+   "name": "Commits at the same time",
+   "where": {
+    "env": "STRATA_COMMIT_OVERLAP"
+   },
+   "type": "switch",
+   "what": "After a window the cards store its results together, not one after the other.",
+   "default": "off",
+   "verdict": "better",
+   "a16": "One request +1% to +2%, same text.",
+   "needs": {
+    "cards": 2
+   }
+  },
+  {
+   "id": "p2p_handoff",
+   "group": "cards",
+   "name": "Hand-over from card to card directly",
+   "where": {
+    "env": "STRATA_P2P_HANDOFF"
+   },
+   "type": "switch",
+   "what": "The result of one card goes straight into the next card's memory, not through system memory.",
+   "default": "off",
+   "verdict": "no gain",
+   "a16": "About +1.5%, inside the noise.",
+   "needs": {
+    "cards": 2
+   }
+  },
+  {
+   "id": "windows",
+   "group": "cards",
+   "name": "Two windows under way (pipeline)",
+   "where": {
+    "arg": "--pipeline-windows"
+   },
+   "type": "choice",
+   "what": "2: the next window starts on the first card while the last one still checks the present window. Works for one request whose drafts are good; needs the switch below when the engine takes several requests at once.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Before the splits it was slower (47.5 against 55 tok/s, with the draft layer on the first card). With the splits in use it was not measured.",
+   "values": [
+    [
+     "2",
+     "on (2)"
+    ],
+    [
+     "0",
+     "off"
+    ]
+   ],
+   "needs": {
+    "cards": 2
+   }
+  },
+  {
+   "id": "windows_batch",
+   "group": "cards",
+   "name": "Two windows: allowed with several requests at once",
+   "where": {
+    "env": "STRATA_PW_WITH_BATCH"
+   },
+   "type": "switch",
+   "what": "Lets 'Two windows under way' work in an engine that takes several requests.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Only useful with the setting above.",
+   "needs": {
+    "cards": 2,
+    "parallel": 2
+   }
+  },
+  {
+   "id": "mtp_first",
+   "group": "cards",
+   "name": "Two windows: draft layer on the first card",
+   "where": {
+    "env": "STRATA_MTP_STAGE0"
+   },
+   "type": "switch",
+   "what": "Puts the draft layer on the first card, so it does not share the last card with the window. Works only with two windows under way.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Was on in the one test of two windows (see above).",
+   "needs": {
+    "cards": 2
+   }
+  },
+  {
+   "id": "attn_split",
+   "group": "kernels",
+   "name": "Split attention",
+   "where": {
+    "env": "STRATA_QSA_SPLIT_ATTN"
+   },
+   "type": "switch",
+   "what": "Attention in many small parts on the card's tensor cores. Works on one card too. Needs the int8 context format. Changes rounding, so texts differ.",
+   "default": "off",
+   "verdict": "mixed",
+   "a16": "Four cards: one request +3.5% to +4%, two long ones +6% to +10%, four short ones 7% to 10% slower. In the 1-card config that the server reports at 53 tok/s.",
+   "text": true
+  },
+  {
+   "id": "topk_split",
+   "group": "kernels",
+   "name": "Split top-k",
+   "where": {
+    "env": "STRATA_TOPK_SPLIT"
+   },
+   "type": "switch",
+   "what": "Chooses the context blocks a token looks at in parts. Works on one card too. Counts for long contexts.",
+   "default": "off",
+   "verdict": "better",
+   "a16": "Four cards: about 0.5% on one long request, same text."
+  },
+  {
+   "id": "gu_nt512",
+   "group": "kernels",
+   "name": "Expert kernel with 512 threads",
+   "where": {
+    "env": "STRATA_GU_NT512"
+   },
+   "type": "switch",
+   "what": "For IQ3 experts it needs an engine built with the kit's optional patch qwen4-iq3-kernel. In another engine it does nothing for this model.",
+   "default": "off",
+   "verdict": "no gain",
+   "a16": "Same text, no gain in round 10, with an engine that had the patch."
+  },
+  {
+   "id": "mtp",
+   "group": "drafts",
+   "name": "Draft layer (MTP)",
+   "where": {
+    "config": "mtp"
+   },
+   "type": "choice",
+   "what": "The model's own extra layer that guesses the next tokens. Off frees its memory, and only guesses copied from the context are left.",
+   "default": "on",
+   "verdict": "in use",
+   "a16": "The engine without it was not measured on the A16.",
+   "values": [
+    [
+     "on",
+     "on"
+    ],
+    [
+     "off",
+     "off"
+    ]
+   ]
+  },
+  {
+   "id": "spec",
+   "group": "drafts",
+   "name": "Window size (spec)",
+   "where": {
+    "arg": "--spec"
+   },
+   "type": "int",
+   "what": "The token that is sure plus the guesses, checked in one go. 3 means up to two guesses. Longer windows pay only when most guesses are kept.",
+   "default": "0 (no drafts)",
+   "verdict": "measured",
+   "a16": "3 is best so far: 2 gave 51.8, 4 gave 53.0 and 3 gave 55.0 tok/s (round 4). In round 14 a window of one token took 15 ms and each further token 6 ms, so a guess pays when it is kept about every second time.",
+   "min": 2,
+   "max": 8,
+   "try": [
+    "2",
+    "3",
+    "4",
+    "5"
+   ]
+  },
+  {
+   "id": "spec_min_p",
+   "group": "drafts",
+   "name": "Least probability of a draft (min p)",
+   "where": {
+    "arg": "--spec-min-p"
+   },
+   "type": "num",
+   "what": "A guess below this probability ends the window. Higher: fewer guesses, more of them kept. Lower: longer windows, more thrown away.",
+   "default": "0",
+   "verdict": "no gain",
+   "a16": "0.3 and 0.7 were not faster than 0.5 (round 4, before the splits).",
+   "min": 0,
+   "max": 1,
+   "live": "spec_min_p",
+   "try": [
+    "0.3",
+    "0.4",
+    "0.5",
+    "0.6",
+    "0.7"
+   ]
+  },
+  {
+   "id": "suffix_draft",
+   "group": "drafts",
+   "name": "Guesses copied from the context (lookup)",
+   "where": {
+    "arg": "--suffix-draft"
+   },
+   "type": "int",
+   "what": "When the last N tokens stood in the context before, what followed them there is the guess. Good for code edits. 0 turns it off.",
+   "default": "3",
+   "verdict": "in use",
+   "a16": "The engine's own default. Other values were not measured.",
+   "min": 0,
+   "max": 64,
+   "try": [
+    "0",
+    "2",
+    "3",
+    "4"
+   ]
+  },
+  {
+   "id": "lookup_max_t",
+   "group": "drafts",
+   "name": "Copied guesses: longest window",
+   "where": {
+    "arg": "--lookup-max-t"
+   },
+   "type": "int",
+   "what": "How long a window of copied tokens may be. On several cards at most 8.",
+   "default": "engine's choice",
+   "verdict": "no gain",
+   "a16": "8 was not faster (round 6).",
+   "min": 0,
+   "max": 16,
+   "try": [
+    "4",
+    "6",
+    "8"
+   ]
+  },
+  {
+   "id": "lookup_chain",
+   "group": "drafts",
+   "name": "Copied tokens after the draft layer's",
+   "where": {
+    "arg": "--lookup-chain"
+   },
+   "type": "int",
+   "what": "Adds up to N copied tokens behind the draft layer's guesses.",
+   "default": "0",
+   "verdict": "no gain",
+   "a16": "2 was not faster (round 6).",
+   "min": 0,
+   "max": 7,
+   "try": [
+    "0",
+    "1",
+    "2"
+   ]
+  },
+  {
+   "id": "coupled",
+   "group": "drafts",
+   "name": "Coupled drafts",
+   "where": {
+    "env": "STRATA_SPEC_COUPLED"
+   },
+   "type": "switch",
+   "what": "For requests with a temperature: the draft layer draws its guess with the same random numbers as the model, so more guesses are kept.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. On an RTX 3060 more guesses were kept (62% -> 67%) and the speed stayed the same; there a longer window costs more than here.",
+   "suggest": true,
+   "text": true
+  },
+  {
+   "id": "gumbel",
+   "group": "drafts",
+   "name": "Coupled drafts: second method (Gumbel)",
+   "where": {
+    "env": "STRATA_SPEC_GUMBEL"
+   },
+   "type": "switch",
+   "what": "Another way to draw the words that keeps more guesses. Use it together with the setting above. Sampled texts differ from before.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. +9% on a Ryzen AI Max+ 395, no gain on an RTX 3060.",
+   "suggest": true,
+   "text": true
+  },
+  {
+   "id": "spec_cost",
+   "group": "drafts",
+   "name": "Choose the window by its cost",
+   "where": {
+    "env": "STRATA_SPEC_COST"
+   },
+   "type": "switch",
+   "what": "The engine weighs the time of a longer window against the chance that its guesses are kept.",
+   "default": "off",
+   "verdict": "no gain",
+   "a16": "No gain in round 4, before the splits made longer windows cheaper."
+  },
+  {
+   "id": "spec_fixed",
+   "group": "drafts",
+   "name": "Repeatable windows",
+   "where": {
+    "env": "STRATA_SPEC_FIXED"
+   },
+   "type": "switch",
+   "what": "The engine normally picks window sizes from the times it measures, so two runs can differ. On: fixed costs, the same windows every time. Good for a fair comparison, not for speed.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. From reading the code this is why drafts differ from run to run."
+  },
+  {
+   "id": "piped_mtp",
+   "group": "drafts",
+   "name": "Drafts with several requests",
+   "where": {
+    "env": "STRATA_PIPED_MTP"
+   },
+   "type": "choice",
+   "what": "How the draft layer works while several requests run.",
+   "default": "0",
+   "verdict": "better",
+   "a16": "2 gave +14% to +25% with two long conversations.",
+   "values": [
+    [
+     "2",
+     "2"
+    ],
+    [
+     "1",
+     "1"
+    ],
+    [
+     "0",
+     "off"
+    ]
+   ],
+   "needs": {
+    "cards": 2,
+    "parallel": 2
+   }
+  },
+  {
+   "id": "piped_lookup",
+   "group": "drafts",
+   "name": "Copied guesses with several requests",
+   "where": {
+    "env": "STRATA_PIPED_LOOKUP"
+   },
+   "type": "switch",
+   "what": "Guesses copied from the context also while several requests run.",
+   "default": "off",
+   "verdict": "no gain",
+   "a16": "Same text, no gain in the two-conversation test. Can pay when requests copy much text.",
+   "needs": {
+    "cards": 2,
+    "parallel": 2
+   }
+  },
+  {
+   "id": "chunk",
+   "group": "prompt",
+   "name": "Prompt piece (tokens read at once)",
+   "where": {
+    "arg": "--prefill"
+   },
+   "type": "choice",
+   "what": "Larger pieces read a new prompt faster and take more card memory while they do. Changes rounding.",
+   "default": "engine's choice",
+   "verdict": "not measured",
+   "a16": "Only 4096 was used on the A16. 8192 gave +8% to +34% on other cards.",
+   "values": [
+    [
+     "2048",
+     "2048"
+    ],
+    [
+     "4096",
+     "4096"
+    ],
+    [
+     "6144",
+     "6144"
+    ],
+    [
+     "8192",
+     "8192"
+    ],
+    [
+     "16384",
+     "16384"
+    ],
+    [
+     "auto",
+     "automatic"
+    ]
+   ],
+   "suggest": [
+    "8192"
+   ],
+   "text": true
+  },
+  {
+   "id": "prompt_pipe",
+   "group": "prompt",
+   "name": "Prompt pieces: keep all cards busy",
+   "where": {
+    "arg": "--prefill-pipe"
+   },
+   "type": "num",
+   "what": "How a long prompt is cut so that all cards have work. 0: off. 1: even pieces. Above 1 (try 1024 to 3072): shorter pieces at the end.",
+   "default": "engine's choice",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "min": 0,
+   "max": 262144,
+   "needs": {
+    "cards": 2
+   },
+   "live": "prefill_pipe",
+   "suggest": [
+    "1",
+    "1024"
+   ],
+   "try": [
+    "0",
+    "1",
+    "1024",
+    "2048",
+    "3072"
+   ]
+  },
+  {
+   "id": "handoff_pipe",
+   "group": "prompt",
+   "name": "Hand over a piece in parts",
+   "where": {
+    "env": "STRATA_HANDOFF_PIPE"
+   },
+   "type": "int",
+   "what": "The next card starts on the first part of a piece while the rest is still copied. Same text.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "min": 2,
+   "max": 16,
+   "needs": {
+    "cards": 2
+   },
+   "suggest": [
+    "4"
+   ],
+   "try": [
+    "2",
+    "4",
+    "8"
+   ]
+  },
+  {
+   "id": "split_mtp_batch",
+   "group": "prompt",
+   "name": "Draft layer reads prompts in large pieces",
+   "where": {
+    "env": "STRATA_SPLIT_MTP_BATCH"
+   },
+   "type": "switch",
+   "what": "The draft layer reads a prompt too. On: in large pieces.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. +7.5% on a 32K prompt elsewhere.",
+   "needs": {
+    "cards": 2
+   },
+   "suggest": true
+  },
+  {
+   "id": "two_pass",
+   "group": "prompt",
+   "name": "Choice of context blocks in two passes",
+   "where": {
+    "env": "STRATA_SELECT_TWO_PASS"
+   },
+   "type": "switch",
+   "what": "A quick pass first, the exact one only where it matters. For prompts above 16K tokens, same text.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. An RTX 3090 read 128K tokens 2.2% and 256K tokens 5.2% faster.",
+   "suggest": true
+  },
+  {
+   "id": "equal_cut",
+   "group": "prompt",
+   "name": "Cut a prompt into equal pieces",
+   "where": {
+    "env": "STRATA_PREFILL_EQUAL"
+   },
+   "type": "switch",
+   "what": "Equal pieces in place of full ones and a short rest.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16."
+  },
+  {
+   "id": "short_read",
+   "group": "prompt",
+   "name": "Short follow-ups",
+   "where": {
+    "arg": "--short-read"
+   },
+   "type": "int",
+   "what": "Up to this many new tokens are read the way answers are written, not as a prompt piece.",
+   "default": "64",
+   "verdict": "in use",
+   "a16": "The engine's own default. Other values were not measured.",
+   "min": 0,
+   "max": 4096,
+   "try": [
+    "32",
+    "64",
+    "128"
+   ]
+  },
+  {
+   "id": "kva",
+   "group": "prompt",
+   "name": "Approximate reading",
+   "where": {
+    "env": "STRATA_KVA"
+   },
+   "type": "switch",
+   "what": "Reads long prompts faster by an approximation. Answers about a long document can miss details.",
+   "default": "off",
+   "verdict": "risk",
+   "a16": "Not measured on the A16. It costs quality: leave it off for real work.",
+   "text": true
+  },
+  {
+   "id": "parallel",
+   "group": "several",
+   "name": "Requests at once",
+   "where": {
+    "config": "parallel"
+   },
+   "type": "int",
+   "what": "How many requests one engine serves at the same time. Each takes card memory for its whole context.",
+   "default": "1",
+   "verdict": "in use",
+   "a16": "4 on four cards was measured; one request alone runs at the same speed with it.",
+   "min": 1,
+   "max": 64,
+   "try": [
+    "1",
+    "2",
+    "3",
+    "4"
+   ]
+  },
+  {
+   "id": "batch_groups",
+   "group": "several",
+   "name": "Groups of requests",
+   "where": {
+    "arg": "--batch-groups"
+   },
+   "type": "choice",
+   "what": "Requests run in this many groups that follow each other over the cards. The number must divide the requests at once.",
+   "default": "automatic",
+   "verdict": "not measured",
+   "a16": "The engine's choice is in use.",
+   "values": [
+    [
+     "auto",
+     "automatic"
+    ],
+    [
+     "1",
+     "1"
+    ],
+    [
+     "2",
+     "2"
+    ],
+    [
+     "3",
+     "3"
+    ],
+    [
+     "4",
+     "4"
+    ]
+   ],
+   "needs": {
+    "parallel": 2
+   }
+  },
+  {
+   "id": "decode_share",
+   "group": "several",
+   "name": "Share for writing while a prompt is read",
+   "where": {
+    "env": "STRATA_BATCH_DECODE_SHARE"
+   },
+   "type": "num",
+   "what": "While one request reads its prompt, the others write in this share of the time. Higher: steadier answers, slower reading.",
+   "default": "0.5",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "min": 0,
+   "max": 1,
+   "needs": {
+    "parallel": 2
+   },
+   "try": [
+    "0.3",
+    "0.5",
+    "0.7"
+   ]
+  },
+  {
+   "id": "piped_concurrent",
+   "group": "several",
+   "name": "Write and read at the same time",
+   "where": {
+    "env": "STRATA_PIPED_CONCURRENT"
+   },
+   "type": "switch",
+   "what": "Answers go on while another request's prompt is read, on the cards that are free.",
+   "default": "off",
+   "verdict": "no gain",
+   "a16": "Not worth it in round 6. Elsewhere writers were three times as fast during a read, the reader 25% slower.",
+   "needs": {
+    "cards": 2,
+    "parallel": 2
+   }
+  },
+  {
+   "id": "context",
+   "group": "memory",
+   "name": "Context of each request",
+   "where": {
+    "arg": "--max-context"
+   },
+   "type": "context",
+   "what": "Tokens one request may hold, prompt and answer together.",
+   "default": "engine's choice",
+   "verdict": "in use",
+   "a16": "256K was measured.",
+   "try": [
+    "65536",
+    "131072",
+    "262144"
+   ]
+  },
+  {
+   "id": "kv",
+   "group": "memory",
+   "name": "Context format",
+   "where": {
+    "arg": "--kv"
+   },
+   "type": "choice",
+   "what": "How the context is stored. int8 and fp8: 10.6 KB a token. fp16: 20.5 KB, the most exact. k8v4: 8.2 KB. q4_0: 5.8 KB, the least exact. Split attention needs int8.",
+   "default": "engine's choice",
+   "verdict": "in use",
+   "a16": "Only int8 was measured on the A16.",
+   "values": [
+    [
+     "int8",
+     "int8"
+    ],
+    [
+     "fp8",
+     "fp8"
+    ],
+    [
+     "fp16",
+     "fp16"
+    ],
+    [
+     "k8v4",
+     "k8v4"
+    ],
+    [
+     "q4_0",
+     "q4_0"
+    ]
+   ],
+   "text": true
+  },
+  {
+   "id": "reserve",
+   "group": "memory",
+   "name": "Memory left free on each card (MiB)",
+   "where": {
+    "arg": "--vram-reserve-mib",
+    "also": "vram_reserve_mib"
+   },
+   "type": "int",
+   "what": "Room the engine leaves. Less room lets more experts or requests fit; too little ends in an out-of-memory failure.",
+   "default": "700",
+   "verdict": "in use",
+   "a16": "512 in all rounds. The fullest card had 1.3 GiB free at the peak.",
+   "min": 128,
+   "max": 8192,
+   "try": [
+    "256",
+    "512",
+    "1024"
+   ]
+  },
+  {
+   "id": "prompt_cache",
+   "group": "memory",
+   "name": "Saved points in each conversation",
+   "where": {
+    "arg": "--prompt-cache"
+   },
+   "type": "int",
+   "what": "Places in a conversation the engine can go back to without reading again. About 118 MB each.",
+   "default": "6",
+   "verdict": "in use",
+   "a16": "The engine's own default. Other values were not measured.",
+   "min": 0,
+   "max": 64,
+   "try": [
+    "4",
+    "6",
+    "10"
+   ]
+  },
+  {
+   "id": "prompt_cache_every",
+   "group": "memory",
+   "name": "Tokens between saved points",
+   "where": {
+    "arg": "--prompt-cache-every"
+   },
+   "type": "int",
+   "what": "Closer points lose less when an agent changes something in the middle of its history.",
+   "default": "16384",
+   "verdict": "in use",
+   "a16": "The engine's own default. Other values were not measured.",
+   "min": 0,
+   "max": 1048576,
+   "try": [
+    "8192",
+    "16384",
+    "32768"
+   ]
+  },
+  {
+   "id": "parked",
+   "group": "memory",
+   "name": "Conversations kept in system memory",
+   "where": {
+    "arg": "--conversation-cache-slots"
+   },
+   "type": "int",
+   "what": "Conversations that wait here come back without reading their prompt again. More help when several agents take turns.",
+   "default": "4",
+   "verdict": "in use",
+   "a16": "The engine's own default.",
+   "min": 0,
+   "max": 64,
+   "try": [
+    "4",
+    "8",
+    "16"
+   ]
+  },
+  {
+   "id": "parked_mib",
+   "group": "memory",
+   "name": "System memory for them (MiB)",
+   "where": {
+    "arg": "--conversation-cache-mib"
+   },
+   "type": "int",
+   "what": "The limit for the conversations above. The engine's own choice is 40% of the free memory, at most 8192.",
+   "default": "engine's choice",
+   "verdict": "in use",
+   "a16": "The engine's own choice.",
+   "min": 0,
+   "max": 1048576,
+   "try": [
+    "8192",
+    "16384",
+    "32768"
+   ]
+  },
+  {
+   "id": "expert_cache",
+   "group": "onecard",
+   "name": "Experts kept on the card",
+   "where": {
+    "arg": "--expert-cache"
+   },
+   "type": "text",
+   "what": "How many of the 10,240 experts (about 1.13 MiB each) lie on the card; the rest is computed from system memory. Automatic: as many as fit.",
+   "default": "automatic",
+   "verdict": "not measured",
+   "a16": "With 2000 (about 2.2 GiB) the server reports 53 tok/s. Automatic was never compared: the first thing to try.",
+   "needs": {
+    "one_card": true
+   },
+   "pattern": "auto|[0-9]{1,5}",
+   "suggest": [
+    "auto"
+   ],
+   "per_engine": true,
+   "try": [
+    "auto",
+    "2000",
+    "4000",
+    "6000"
+   ]
+  },
+  {
+   "id": "pcie_frac",
+   "group": "onecard",
+   "name": "Share of missing experts sent to the card",
+   "where": {
+    "arg": "--pcie-frac"
+   },
+   "type": "num",
+   "what": "Experts that are not on the card are computed by the processor or copied over and computed by the card. 0: all by the processor.",
+   "default": "engine's choice",
+   "verdict": "not measured",
+   "a16": "0.05 is in use. Other values were not measured.",
+   "min": 0,
+   "max": 1,
+   "needs": {
+    "one_card": true
+   },
+   "live": "pcie_frac",
+   "suggest": [
+    "0.2"
+   ],
+   "try": [
+    "0",
+    "0.05",
+    "0.1",
+    "0.2",
+    "0.4"
+   ]
+  },
+  {
+   "id": "pool_workers",
+   "group": "onecard",
+   "name": "Processor threads for experts",
+   "where": {
+    "arg": "--pool-workers"
+   },
+   "type": "int",
+   "what": "Threads that compute experts in system memory. Too many slow each other down, above all over two processors.",
+   "default": "all cores",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16 server.",
+   "min": 1,
+   "max": 256,
+   "needs": {
+    "one_card": true
+   },
+   "suggest": [
+    "20",
+    "40"
+   ],
+   "try": [
+    "16",
+    "20",
+    "32",
+    "40"
+   ]
+  },
+  {
+   "id": "adapt_swaps",
+   "group": "onecard",
+   "name": "Experts swapped at a time",
+   "where": {
+    "arg": "--adapt-swaps"
+   },
+   "type": "int",
+   "what": "How many experts change places when the card follows what the conversation uses. 0: never.",
+   "default": "96",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "min": 0,
+   "max": 1024,
+   "needs": {
+    "one_card": true
+   },
+   "try": [
+    "0",
+    "32",
+    "96"
+   ]
+  },
+  {
+   "id": "adapt_every",
+   "group": "onecard",
+   "name": "Windows between swaps",
+   "where": {
+    "arg": "--adapt-every"
+   },
+   "type": "int",
+   "what": "How often the engine looks for experts to swap.",
+   "default": "4",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "min": 1,
+   "max": 1024,
+   "needs": {
+    "one_card": true
+   },
+   "try": [
+    "2",
+    "4",
+    "8"
+   ]
+  }
+ ],
+ "refused": {
+  "STRATA_VHEAD_BITPLANE": "it gave wrong text on the A16 (round 9)"
+ },
+ "suggested": [
+  {
+   "set": {
+    "coupled": "1"
+   },
+   "why": "Keeps more guesses for requests with a temperature. Not measured here."
+  },
+  {
+   "set": {
+    "coupled": "1",
+    "gumbel": "1"
+   },
+   "why": "The second method of the same."
+  },
+  {
+   "set": {
+    "coupled": "1",
+    "gumbel": "1",
+    "spec": "4"
+   },
+   "why": "If more guesses are kept, a longer window can pay."
+  },
+  {
+   "set": {
+    "spec": "4"
+   },
+   "why": "The splits made each further token cheaper (9 -> 6 ms). Measured last before them."
+  },
+  {
+   "set": {
+    "moe_split_spare": "1"
+   },
+   "why": "2 beat 5. Fewer than 2 was not measured."
+  },
+  {
+   "set": {
+    "windows": "2",
+    "windows_batch": "1",
+    "mtp_first": "1"
+   },
+   "why": "The one setting made to use the time the cards wait. Slower before the splits; not measured with them."
+  },
+  {
+   "set": {
+    "chunk": "8192"
+   },
+   "why": "Reads new prompts faster on other cards. Needs more memory while it reads."
+  },
+  {
+   "set": {
+    "prompt_pipe": "1"
+   },
+   "why": "Keeps all cards busy at the end of a long prompt."
+  },
+  {
+   "set": {
+    "handoff_pipe": "4",
+    "two_pass": "1",
+    "split_mtp_batch": "1"
+   },
+   "why": "Three prompt settings that keep the text the same."
+  },
+  {
+   "set": {
+    "expert_cache": "auto"
+   },
+   "why": "As many experts on the card as fit. The recipe's 2000 was never compared."
+  },
+  {
+   "set": {
+    "pcie_frac": "0.2"
+   },
+   "why": "Lets the card compute more of the experts that are in system memory."
+  },
+  {
+   "set": {
+    "pool_workers": "20"
+   },
+   "why": "One thread for each core of about half a processor; fewer can be faster over two processors."
+  }
+ ]
+}

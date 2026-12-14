@@ -86,6 +86,7 @@ from the server to the laptop.
 - **A new model:** [docs/MODELS.md](docs/MODELS.md). A recipe in `models/` names the files, the conversion steps and
   the run config.
 - **A change to the A16 patches:** [patches/README.md](patches/README.md).
+- **Looking for more speed:** [docs/TUNE.md](docs/TUNE.md): change a setting, test it, compare.
 - **A measurement:** [harness/README.md](harness/README.md). What was measured so far: [results/RESULTS.md](results/RESULTS.md).
 
 ## Commands
@@ -100,6 +101,8 @@ from the server to the laptop.
                                   for a router; --gpus auto|1,2,3  --context 128k  --parallel 3)
 ./kit model switches <instance>|--all [--dry-run]   configs that exist already take the recipe's present switches
 ./kit serve plan|start|stop|logs|delete <instance>      ./kit serve status
+./kit tune <instance> [name=value ...] | --list     see and change the engine settings (docs/TUNE.md)
+./kit speed <instance> [--try 'name=value ...']     test the speed, as it is or with other settings
 ./kit round <instance> [--name N] -- <harness arguments>
 ./kit bundle [--images] [--release]
 ./kit sync make|apply|status|forget         small files after the first bundle (docs/SYNC.md)

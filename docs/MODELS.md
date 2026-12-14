@@ -147,7 +147,7 @@ A recipe can hold several settings of the same model. `./kit model list` shows t
 | `4gpu` (default) | 4 | 4 | 256K | every A16 switch, layers 12 / 12 / 12 / 4 | round 14 (`m_fast`) |
 | `3gpu` | 3 | 3 | 256K | every A16 switch; the engine divides the layers | no round; see below |
 | `2gpu` | 2 | 3 | 256K | the same switches as `3gpu` | no |
-| `1gpu` | 1 | 3 | 128K | 2000 MiB of experts on the card, the rest read from system memory; no A16 switch | no |
+| `1gpu` | 1 | 3 | 128K | 2,000 of the 10,240 experts on the card (about 2.2 GiB), the rest computed from system memory; the switches of the server's own 1-card config | 53 tok/s decode, 829 tok/s prefill, reported by the server's owner; no round |
 
 ```sh
 ./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --instance q3 --variant 3gpu --port 8087
@@ -203,12 +203,18 @@ share the prepared files, which are only read. `./kit serve start` refuses cards
 The 3-card and 1-card variants take their numbers from configs that existed on the server before the kit. They
 were not part of any round. `3gpu` and `2gpu` had the experts split left out at first, because its copies take memory.
 On 2026-12-14 the owner of the server tried it there and found it better, so both have it now, and `3gpu-moe` is only
-another name for `3gpu`. `1gpu` has no split: there is no other card in its engine to give experts to. To get
-figures for 3 cards:
+another name for `3gpu`. To get figures for 3 cards:
 
 ```sh
 ./kit round q3 --name three-cards -- --arms base,m_moe,m_all --rounds 3 --sample --long
 ```
+
+`1gpu` had no A16 switch at first, because this page took all of them for splits over cards. That was wrong for two:
+`STRATA_QSA_SPLIT_ATTN` (attention in parts) and `STRATA_TOPK_SPLIT` (the choice of context blocks in parts) divide the
+work inside one card. The server's own 1-card config has them, and since 2026-12-14 the variant has that config's
+switches. By the engine's code, not by a test, the others do nothing in this engine: the head, matrix and MTP-in-groups
+switches need a second card, and `STRATA_GU_NT512` needs the optional kernel patch for IQ3 experts. An instance written
+before the change gets the switches with `./kit model switches <instance>`.
 
 ## Router mode: several engines behind one port
 
@@ -255,6 +261,6 @@ cards and arguments shown above. Strata's own 43 tests of the router pass in the
 run image.
 
 On one card the model does not fit: one A16 has 15 GB and the model's trunk alone is 15 GB. The engine keeps the
-experts it uses most on the card and reads the others from system memory. That works and is slower. How much
-slower on this server was not measured.
+experts it uses most on the card and computes the others from system memory. The server's owner reports 53 tok/s decode
+and 829 tok/s prefill for this (2026-12-14); which prompts and how many requests was not noted.
 

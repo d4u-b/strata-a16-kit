@@ -166,24 +166,44 @@ def round_state():
     return rows[:60]
 
 
+def tuning_state():
+    """The settings as kitlib/tuning.json has them; the page makes its controls from this."""
+    from . import tune
+    reg = tune.register()
+    return {"layers": reg["layers"], "groups": reg["groups"], "settings": reg["settings"], "suggested": reg["suggested"]}
+
+
+def tune_state(name):
+    """One instance on the Tune page: every setting now and in the recipe, and its speed tests."""
+    from . import models, speed, tune
+    if not NAME.match(name or "") or name not in models.instances():
+        raise Bad("there is no instance %s" % name)
+    c, kit = read_json(models.config_path(name), {}) or {}, read_json(models.config_path(name)[:-5] + ".kit.json", {}) or {}
+    want = tune.recipe_config(name, kit)
+    return {"name": name, "recipe": want is not None, "rows": tune.rows(c, want), "own": tune.own_values(c), "cards": [n for n, _e in tune.parts(c)],
+            "variant": kit.get("layout") or kit.get("variant") or "", "changes": tune.short_changes(c, want), "words": tune.words_for(c, want),
+            "tests": speed.records(name)[-60:]}
+
+
 def state():
     c = cfg()
     from . import source
     return {"role": role(), "label": c["label"], "geometries": c["geometries"], "host": socket.gethostname(),
             "paths": {"kit": ROOT, "out": out_dir(), "data": data_dir(), "models": models_dir()},
             "kit": part(kit_state), "source": part(source.state), "images": part(image_state), "releases": part(release_state),
-            "recipes": part(recipe_state), "sync": part(sync_state), "rounds": part(round_state)}
+            "recipes": part(recipe_state), "sync": part(sync_state), "rounds": part(round_state),
+            "tuning": part(tuning_state)}
 
 
 def instance_state():
-    from . import models, serve
+    from . import models, serve, speed, tune
     out = run([podman(), "ps", "-a", "--filter", "label=" + serve.LABEL, "--format",
-               "{{index .Labels \"%s\"}}|{{.Status}}|{{index .Labels \"strata-a16.release\"}}|{{index .Labels \"%s\"}}" % (
-                   serve.LABEL, serve.CARDS)], check=False, capture=True)
+               "{{index .Labels \"%s\"}}|{{.Status}}|{{index .Labels \"strata-a16.release\"}}|{{index .Labels \"%s\"}}|{{index .Labels \"%s\"}}|{{index .Labels \"%s\"}}" % (
+                   serve.LABEL, serve.CARDS, serve.TRIAL, serve.SETTINGS)], check=False, capture=True)
     cont = {}
     for line in (out or "").splitlines():
-        f = (line.split("|") + ["", "", ""])[:4]
-        cont[f[0]] = {"status": f[1], "release": f[2], "cards": f[3]}
+        f = (line.split("|") + [""] * 5)[:6]
+        cont[f[0]] = {"status": f[1], "release": f[2], "cards": f[3], "trial": bool(f[4].strip()), "settings": f[5].strip()}
     rows = []
     for name in models.instances():
         p = models.config_path(name)
@@ -193,7 +213,8 @@ def instance_state():
         row = {"name": name, "port": c.get("port"), "parallel": parallel, "context": ctx,
                "engines": len(c.get("replicas") or []) or 1, "recipe": kit.get("recipe", ""), "variant": kit.get("variant", ""),
                "layout": kit.get("layout", ""), "release": kit.get("release", ""), "cards": models.asked_cards(c, kit),
-               "sizes": [len(e) for e in models.engine_cards(c)], "on": "", "state": "none", "status": "", "runs": ""}
+               "sizes": [len(e) for e in models.engine_cards(c)], "on": "", "state": "none", "status": "", "runs": "",
+               "trial": False, "stale": False, "now": None, "changes": part(lambda: tune.short_changes(c, tune.recipe_config(name, kit)))}
         k = cont.get(name)
         if k:
             up = k["status"].lower().startswith("up")
@@ -201,7 +222,13 @@ def instance_state():
             if up:
                 answers, loaded, _ = serve.health(int(c.get("port") or 0), 1) if c.get("port") else (False, False, "")
                 row["state"] = "loaded" if loaded else "loading" if answers else "starting"
-                row["on"] = k["cards"]
+                row["on"], row["trial"] = k["cards"], k["trial"]
+                row["stale"] = bool(k["settings"]) and not k["trial"] and k["settings"] != tune.digest(c)      # changed since it was started
+                m = speed.asking(c, 1) if loaded else None
+                if m:
+                    now, last = m.get("live") or {}, (m.get("requests") or [{}])[0]
+                    row["now"] = {"state": now.get("state"), "running": now.get("running") or (1 if now.get("state") in ("reading", "generating") else 0),
+                                  "tok_s": now.get("tok_s"), "read": now.get("prompt_read"), "of": now.get("prompt_total"), "last": last.get("decode_tok_s")}
         rows.append(row)
     return rows
 
@@ -298,6 +325,22 @@ def sizes(p):
     return (["--context", str(ctx)] if ctx else []) + (["--parallel", str(par)] if par else [])
 
 
+def setting(w):
+    """One name=value word of ./kit tune, as the page sends it.  (The command checks the value itself.)"""
+    from . import tune
+    m = re.match(r"([A-Za-z_-][A-Za-z0-9_-]{0,60})=([A-Za-z0-9_.,:/+-]{0,120})\Z", str(w))
+    if not m or not (m.group(1) in tune.register()["by"] or tune.OWN_ENV.match(m.group(1)) or tune.OWN_FLAG.match(m.group(1))):
+        raise Bad("%r is not a setting the kit knows" % (w,))
+    return str(w)
+
+
+def settings_in(p, key):
+    v = p.get(key) or []
+    if not isinstance(v, list) or len(v) > 100:
+        raise Bad("not what the page sends as %s" % key)
+    return [setting(w) for w in v]
+
+
 def a_file(p):
     """A sync or bundle file: one that was uploaded or made here, or a full path on this machine."""
     where, name, path = p.get("where"), p.get("file"), p.get("path")
@@ -391,6 +434,30 @@ def action(name, p):
             argv += ["--port", str(port)]
         argv += sizes(p)
         return "Write the config %s" % (inst or n), argv + flags(p, ("force", "--force")), "model"
+    if name == "tune":
+        inst, words = word(p, "instance"), settings_in(p, "set")
+        if not words and not p.get("recipe"):
+            raise Bad("no setting was changed")
+        return ("The recipe's settings for %s" if p.get("recipe") else "Settings of %s") % inst, \
+            ["tune", inst] + flags(p, ("recipe", "--recipe")) + (["--"] + words if words else []), "serve:" + inst
+    if name == "speed":
+        inst = word(p, "instance")
+        only = [x for x in (p.get("only") or []) if x in ("one", "long", "two")]
+        if not only:
+            raise Bad("choose at least one test")
+        tries = [" ".join(settings_in({"t": str(t).split()}, "t")) for t in (p.get("tries") or [])]
+        if len(tries) > 24 or "" in tries:
+            raise Bad("give 1 to 24 changes to try, each with a setting")
+        long_tokens, rounds = number(p, "long_tokens", 8192, 1048576), number(p, "rounds", 1, 20)
+        label = re.sub(r"[^\w .,:;+=()/-]", "", str(p.get("label") or ""))[:60].strip(" -")
+        return "Speed test of %s%s" % (inst, ", %d change(s) to try" % len(tries) if tries else ""), \
+            ["speed", inst, "--only", ",".join(only)] + (["--rounds", str(rounds)] if rounds else []) + \
+            (["--long-tokens", str(long_tokens)] if long_tokens else []) + (["--label=" + label] if label else []) + \
+            ["--try=" + t for t in tries] + flags(p, ("mock", "--mock"), ("no_base", "--no-base"), ("force", "--force")), "serve:" + inst
+    if name in ("speed.use", "speed.forget"):
+        inst, rid = word(p, "instance"), word(p, "id", re.compile(r"^([0-9]{8}-[0-9]{6}-[0-9]{2}|all)$"))
+        return ("Settings of test %s for %s" if name == "speed.use" else "Remove test %s of %s") % (rid, inst), \
+            ["speed", inst, "--use" if name == "speed.use" else "--forget", rid], "serve:" + inst
     if name == "serve.delete":
         inst = word(p, "instance")
         return "Delete %s" % inst, ["serve", "delete", inst], "serve:" + inst         # (the group of its start)
@@ -407,6 +474,7 @@ def action(name, p):
         cards = word(p, "gpus", CARDS, need=False)
         return "Start %s" % inst, ["serve", "start", inst] + (["--release", rel] if rel else []) + \
             flags(p, ("mock", "--mock"), ("replace", "--replace"), ("no_wait", "--no-wait"), ("force", "--force")) + \
+            ["--set=" + w for w in settings_in(p, "set")] + \
             (["--restart", restart] if restart else []) + (["--gpus", cards] if cards else []) + sizes(p), "serve:" + inst
     if name == "serve.status":
         return "What runs", ["serve", "status"], None
@@ -687,6 +755,13 @@ class Page(http.server.BaseHTTPRequestHandler):
                 return self.send(200, state())
             if url.path == "/api/live":
                 return self.send(200, live(srv.tasks))
+            if url.path == "/api/tune":
+                return self.send(200, tune_state(q.get("instance", "")))
+            if url.path == "/api/requests":
+                from . import speed
+                if not NAME.match(q.get("instance", "")):
+                    raise Bad("there is no such instance")
+                return self.send(200, speed.recent(q["instance"]))
             if url.path == "/api/tasks":
                 return self.send(200, srv.tasks.listing())
             m = re.match(r"^/api/task/([0-9-]+)$", url.path)

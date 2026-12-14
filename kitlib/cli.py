@@ -17,6 +17,8 @@ HELP = """strata-a16-kit
   ./kit release list|show           what is built
   ./kit model list|check|lock|prepare|config <name>   GGUF files -> what the engine loads
   ./kit serve plan|start|stop|status|logs <instance>  run a release on the cards (plan: show, start nothing)
+  ./kit tune <instance> [name=value ...]  the engine's settings: show or change them (--list: what each does)
+  ./kit speed <instance> [--try '...']    test its speed, as it is and with other settings; the config stays as it is
   ./kit bundle [--images] [--release]  everything to carry to the other machine, as files (4 GB, once)
   ./kit sync make|apply|status|forget  after that: one small file with only what the other machine lacks
   ./kit round ...                   a measurement round with the harness
@@ -55,6 +57,12 @@ def main(argv):
         if cmd == "serve":
             from . import serve
             return serve.main(rest)
+        if cmd == "tune":
+            from . import tune
+            return tune.main(rest)
+        if cmd == "speed":
+            from . import speed
+            return speed.main(rest)
         if cmd == "bundle":
             from . import bundle
             return bundle.main(rest)
@@ -74,6 +82,9 @@ def main(argv):
     except KeyboardInterrupt:
         say("kit: stopped")
         return 130
+    except BrokenPipeError:                      # ./kit tune --list | head
+        sys.stdout = open("/dev/null", "w")
+        return 0
 
 
 def source(argv):

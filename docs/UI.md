@@ -34,6 +34,7 @@ browser remembers it, and the address bar no longer shows it.
 |---|---|
 | Overview | See the machine, the release, the images, the cards' memory, what runs. Check the machine (`./kit doctor`). |
 | Serve | Start, stop, plan, read the logs of and delete an instance. Write a new config from a recipe: one engine, or a router of several engines behind one port. Give the configs that exist the recipe's present switches. |
+| Tune | See and change the engine settings of an instance, test its speed, try other settings without touching the config, compare the results, see the speed of your programs' last requests ([TUNE.md](TUNE.md)). |
 | Models | Check a recipe's files, see the steps, prepare. |
 | Build | Apply the patches, move to a new Strata release, build or load the images, compile the engines, see the releases. |
 | Sync | Make a sync file and download it; upload a file from the other machine and apply it. |
@@ -73,4 +74,4 @@ The way back is the same: Make the answer file on the server's page, download it
   address stays the same.
 - **The tasks' output** is kept in `out/ui/tasks`, the last 200 of them.
 - **The page asks before** it stops or deletes an instance, applies a sync, prepares a model or starts a round.
-- **What it cannot do:** edit a config or `site.env` (use an editor), and anything the kit has no command for.
+- **What it cannot do:** edit `site.env` or the parts of a config that Tune does not show (use an editor), and anything the kit has no command for.

@@ -372,7 +372,36 @@ gave another text. `m_ref` gave the same text in both of its rounds. This is not
 - The windows change before the text does. The first follow-up gave the same text in all runs, in 140 or 141 windows in most of them and in
   130 and 132 in the two runs that later gave the same other text. So the number of drafts offered is not the same in every run.
 
-Why the drafts differ from run to run is not known. It was not looked for in the code.
+Why the drafts differ from run to run was not known then. A likely cause, from reading the code and not confirmed by a test: the engine
+chooses how many tokens to draft from the round times it measures while it runs, and those differ a little each time.
+`STRATA_SPEC_FIXED=1` switches that choice off (`spec_fixed` in `./kit tune`).
 
 Recommended after round 14: `m_fast`, that is the live config with engine `engine-0.1.79-a16-moe`, `STRATA_MOE_SPLIT=1` and
 `STRATA_COMMIT_OVERLAP=1`. `split_on.py on` writes it into the live config and keeps the old one; `split_on.py off` goes back. Watch the memory of the first three cards for the first days. Without `STRATA_MOE_SPLIT` the memory is as before.
+
+### What a window costs (from the profile arm `m_prof` and a fit over the runs)
+
+One request at 82,000 tokens, all splits on, engine `engine-0.1.79-a16-moe`. A window (2.84 tokens checked, 2.49 kept) took 33.7 ms: the
+check 29.4, the drafts 4.0, the commit 0.3. The cards' layers run one after the other: 8.9, 8.2, 8.2 and 4.2 ms.
+
+| step of the check | ms a window | on how many cards |
+|---|---|---|
+| experts | 6.5 | all |
+| hyper-connections | about 6.5 | one |
+| large matrices | 3.1 | all |
+| out projection | 2.3 | all |
+| keys, values and index of the attention layers | 2.1 | partly all |
+| shared expert | 1.9 | one |
+| attention | 1.7 | one |
+| output head | 1.5 | all |
+| the rest (plan, recurrence, router, choice of blocks) | 3.4 | one |
+
+- **The hyper-connections are now the largest step that runs on one card only.** Dividing them has not been tried.
+- A window costs about 15.4 ms for its first token and 6.0 ms for each further one (without the experts split 8.7, without any split 9.1).
+  So one more guess pays when it is kept about every second time. Drafts that are kept more often are worth more than longer ones.
+
+## One card: reported from the server (2026-12-14)
+
+The server's owner reports **53 tok/s decode and 829 tok/s prefill** on one A16 with the switches that the recipe's `1gpu` variant has now:
+3 requests at once, 128K context, 2,000 experts on the card. The kit has no log of it: the prompts, the temperature, the number of requests
+and the speed before the change were not noted. `./kit speed <instance>` on a 1-card instance would give a line to compare with.

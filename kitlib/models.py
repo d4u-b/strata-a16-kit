@@ -529,9 +529,10 @@ def config(name, instance=None, force=False, variant=None, gpus=None, port=None,
     set_size(c, context, parallel)
     for d in ("configs", "logs", "profiles"):
         os.makedirs(data_dir(d), exist_ok=True)
+    rel = release_name()                     # (asked before anything is written)
     write_json(path, c)
     write_json(path[:-5] + ".kit.json", {"recipe": name, "variant": variant or "", "layout": layout or "", "geometry": r["geometry"],
-                                        "release": release_name(), "host_gpus": host_gpus if gpus else "auto", "restart": "no"})
+                                        "release": rel, "host_gpus": host_gpus if gpus else "auto", "restart": "no"})
     say("wrote %s\n      %s" % (path, path[:-5] + ".kit.json"))
     say("  %s, %s request(s) at once%s, context %s for each, port %s, release %s" % (
         what, size_of(c)[1], " in each engine" if layout else "", context_text(size_of(c)[0]), c.get("port"), release_name()))
