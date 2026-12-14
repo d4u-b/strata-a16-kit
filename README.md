@@ -39,7 +39,7 @@ So there is one engine folder per shape. A model's recipe says which one it need
 On the laptop:
 
 ```sh
-git clone --recurse-submodules <this repo> && cd strata-a16-kit
+git clone --recurse-submodules git@github.com:d4u-b/strata-a16-kit.git && cd strata-a16-kit
 ./kit doctor
 ./kit image build && ./kit image save      # pulls two base images (about 7 GB) the first time
 ./kit source apply                         # upstream + patches -> out/src/<release>
@@ -108,7 +108,8 @@ site.env              this machine's folders (not in git; see site.env.example)
 out/                  everything that is made (not in git): src, build, releases, images, bundles
 ```
 
-`site.env` and `out/` never go into a commit. Keep host paths, host names and keys out of the tracked files.
+`site.env` and `out/` never go into a commit. This repository is public: keep host paths, host names, user names
+and keys out of the tracked files. They belong in `site.env`.
 
 ## What was tested, and what was not
 
