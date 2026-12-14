@@ -610,7 +610,7 @@ def put_release(name, m, work, got, used, index):
 def apply_server(folder, info):
     sub, pin = strata_dir(), info["strata_commit"]
     mode = (info.get("strata") or {}).get("mode", "none")
-    missing = []
+    missing, busy = [], []
     # look first: a file that does not fit this machine changes nothing
     if not info.get("kit_only"):
         if mode == "delta" and not has_commit(sub, info["strata"]["base"]):
@@ -638,9 +638,11 @@ def apply_server(folder, info):
         if os.path.exists(rdir):
             users = users_of(name)
             if users:
-                missing.append("release %s is here with other files and in use by %s: stop it first (./kit serve stop <instance>)"
-                               % (name, ", ".join(users)))
+                busy.append("release %s is here with other files, and %s runs from it" % (name, ", ".join(users)))
         todo.append((name, m))
+    if busy and not missing:
+        raise Stop("; ".join(busy) + ".\n  Nothing was changed but the kit's commits. Stop it (./kit serve stop <instance>), "
+                   "apply the file again, and start it.")
     if missing:
         raise Stop("this file expects things that this machine does not have:\n  - " + "\n  - ".join(missing) +
                    "\n  Nothing was changed but the kit's commits. Make the answer here: ./kit sync make\n"
