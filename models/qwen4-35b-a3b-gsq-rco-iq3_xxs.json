@@ -97,12 +97,6 @@
    "python": "from strata_control import qwen4_family as Q; Q.write_uniform_profile(OUTPUT)"
   }
  ],
- "host_gpus": [
-  0,
-  1,
-  2,
-  3
- ],
  "config_note": "The setting that was fastest in round 14 on 4x A16 (m_fast). Every A16 switch is opt-in in the engine; take a line out of env and that part runs as upstream does. Never set STRATA_VHEAD_BITPLANE=1 here (wrong text, round 9).",
  "config": {
   "exe": "{engine}/strata",
@@ -187,6 +181,83 @@
    "lib_dirs": [
     "{engine}"
    ]
+  }
+ },
+ "default_variant": "4gpu",
+ "variants": {
+  "4gpu": {
+   "cards": 4,
+   "about": "4 cards, 4 requests at once, 256K context. The setting measured fastest in round 14 (m_fast)."
+  },
+  "3gpu": {
+   "cards": 3,
+   "about": "3 cards, 3 requests at once, 256K context. Heads, matrices, attention and top-k divided over the cards; the layers are divided by the engine (layer_split auto). Not measured: the rounds ran on 4 cards.",
+   "set": {
+    "parallel": 3,
+    "layer_split": "auto"
+   },
+   "args": {
+    "--max-context": "262144",
+    "--expert-cache": "auto"
+   },
+   "env": {
+    "STRATA_NO_ARENA_THP": "1",
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "STRATA_PIPED_MTP": "2",
+    "STRATA_HEAD_SPLIT": "all",
+    "STRATA_DENSE_SPLIT": "all",
+    "STRATA_DENSE_SPLIT_BATCH": "0",
+    "STRATA_QSA_SPLIT_ATTN": "1",
+    "STRATA_PIPED_LOOKUP": "1",
+    "STRATA_TOPK_SPLIT": "1",
+    "STRATA_GU_NT512": "0"
+   }
+  },
+  "3gpu-moe": {
+   "cards": 3,
+   "about": "3gpu plus the experts on all cards and the commits at the same time. Never run on 3 cards: the experts' copies took about 2 GiB a card on 4 cards. Try it with a round before you rely on it.",
+   "set": {
+    "parallel": 3,
+    "layer_split": "auto"
+   },
+   "args": {
+    "--max-context": "262144",
+    "--expert-cache": "auto"
+   },
+   "env": {
+    "STRATA_NO_ARENA_THP": "1",
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "STRATA_PIPED_MTP": "2",
+    "STRATA_HEAD_SPLIT": "all",
+    "STRATA_DENSE_SPLIT": "all",
+    "STRATA_DENSE_SPLIT_BATCH": "0",
+    "STRATA_QSA_SPLIT_ATTN": "1",
+    "STRATA_PIPED_LOOKUP": "1",
+    "STRATA_TOPK_SPLIT": "1",
+    "STRATA_GU_NT512": "0",
+    "STRATA_MOE_SPLIT": "1",
+    "STRATA_MOE_SPLIT_BATCH": "0",
+    "STRATA_COMMIT_OVERLAP": "1"
+   }
+  },
+  "1gpu": {
+   "cards": 1,
+   "about": "1 card, 3 requests at once, 128K context, 2000 MiB of experts on the card and the rest read from system memory. No A16 switch: they divide work over the cards of a split, and here there is one. Not measured.",
+   "set": {
+    "parallel": 3,
+    "port": 8088
+   },
+   "drop": [
+    "layer_split"
+   ],
+   "args": {
+    "--max-context": "131072",
+    "--expert-cache": "2000"
+   },
+   "env": {
+    "STRATA_NO_ARENA_THP": "1",
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID"
+   }
   }
  }
 }

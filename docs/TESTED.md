@@ -22,6 +22,7 @@ yet.** The server's limits were taken from the facts collected there, not from a
 | Serve | `./kit serve start <instance> --mock`, a chat request with temperature 0.7, `--replace`, `logs`, `stop` | Strata's server from the release answers from the run image with the kit's config. A container the kit did not make is refused, for start and for stop. Without cards and without `--mock` the start is refused. |
 | Round | `./kit round <instance> --mock -- --arms base,m_ref,m_fast --rounds 1 --sample` | the harness starts and stops the server three times, each arm on the release's engine, and writes its summary. The numbers of a mock engine mean nothing. |
 | Bundle | `./kit bundle --images --release`, the one tar unpacked, `sh unpack.sh` into an empty folder with an **empty podman store** | 3.91 GB. Kit and submodule come up at the right commits with no network. Both images load with the ids they had. The release is unpacked with its hard links. `./kit doctor` is clean, `./kit build` finds both engines built, the mock server starts from the loaded image. About 9 minutes. |
+| Variants | `./kit model config … --variant 3gpu --gpus 1,2,3` and `--variant 1gpu --gpus 0`, both started at once with `--mock` | the configs hold the cards, context, requests at once and switches of each variant; two instances run side by side on their own ports. A wrong number of cards is refused. |
 | Doctor | `./kit doctor` in the laptop role, and in the server role on this machine without cards | clean; and 6 plain failures for the missing cards and driver, no crash. |
 | Kit | `source status`, `image list`, `model list` with Python 3.6.8 | run. The other commands were run with Python 3.11 only. |
 
@@ -60,7 +61,9 @@ should give the same bytes on the server; a difference is worth a look. First 16
   downloaded.
 - **A real upstream update.** v0.2.30 is the newest release today. The update path was tried backwards, to 0.2.29
   and 0.2.26, and a conflict was not resolved to the end.
-- **Host cards chosen as a subset** (`host_gpus` other than all four). The kit passes them by device number; the
-  order inside the container was not checked.
+- **The 3-card and 1-card variants on cards.** Only their configs were made and started with the mock engine. The
+  A16 switches were measured on 4 cards only. `3gpu-moe` has never run anywhere.
+- **Host cards chosen as a subset** (`--gpus 1,2,3`). The kit passes them by device number; the order inside the
+  container was not checked.
 - Strata's own test suite on the patched tree was not run from the kit. It was run on the fork branch with the same
   tree (see the pull request text there).

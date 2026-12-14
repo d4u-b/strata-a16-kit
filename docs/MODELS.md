@@ -111,8 +111,40 @@ The recipe's config has `"host": "0.0.0.0"`: the server listens on every network
 that was measured does. With `"host": "127.0.0.1"` only the machine itself can reach it. Strata recommends an API
 key for anything wider than that. The config carries none: add it the way your present server gets its key.
 
-## Cards
+## Variants: 4 cards, 3 cards, 1 card
 
-`host_gpus` in `<instance>.kit.json` lists the host's cards by the number in `/dev/nvidia<N>`. Inside the container
-they count from 0 in that order. So an instance on host cards 2 and 3 has `"host_gpus": [2, 3]` and, in its config,
-`"gpu": [0, 1]`. The kit checks that the two lists have the same length.
+A recipe can hold several settings of the same model. `./kit model list` shows them. For Qwen4:
+
+| Variant | Cards | Requests at once | Context | What it sets | Measured |
+|---|---|---|---|---|---|
+| `4gpu` (default) | 4 | 4 | 256K | every A16 switch, layers 12 / 12 / 12 / 4 | round 14 (`m_fast`) |
+| `3gpu` | 3 | 3 | 256K | heads, matrices, attention, top-k and lookup drafts divided; the engine divides the layers | no |
+| `3gpu-moe` | 3 | 3 | 256K | `3gpu` plus the experts on all cards and the commits at the same time | no, never run on 3 cards |
+| `1gpu` | 1 | 3 | 128K | 2000 MiB of experts on the card, the rest read from system memory; no A16 switch | no |
+
+```sh
+./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --instance q3 --variant 3gpu --gpus 1,2,3 --port 8087
+./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --instance q1 --variant 1gpu --gpus 0     --port 8088
+./kit serve start q3
+./kit serve start q1
+```
+
+`--gpus` names the host's cards by the number in `/dev/nvidia<N>`. Inside the container they count from 0 in that
+order, so the config always says `"gpu": [0, 1, 2]` for three cards, whichever three they are. The kit writes the
+host's numbers into `<instance>.kit.json` (`host_gpus`) and checks that the two lists have the same length.
+
+Instances on different cards run side by side: each has its own container, port, logs and measured profile. They
+share the prepared files, which are only read. `./kit serve start` refuses cards that already hold memory.
+
+The 3-card and 1-card variants take their numbers from configs that existed on the server before the kit. They
+were not part of any round. `3gpu` leaves the experts split out on purpose: on 4 cards its copies took about 2 GiB
+a card, and with 3 cards each card already holds more of the model. To find out what 3 cards can do:
+
+```sh
+./kit round q3 --name three-cards -- --arms base,m_moe,m_all --rounds 3 --sample --long
+```
+
+On one card the model does not fit: one A16 has 15 GB and the model's trunk alone is 15 GB. The engine keeps the
+experts it uses most on the card and reads the others from system memory. That works and is slower. How much
+slower on this server was not measured.
+

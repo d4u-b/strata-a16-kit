@@ -304,21 +304,54 @@ def config_path(instance):
     return data_dir("configs", instance + ".json")
 
 
-def config(name, instance=None, force=False):
+def set_arg(args, flag, value):
+    """Give a flag of the engine's argument list another value; add the flag when it is not there."""
+    if flag in args and args.index(flag) + 1 < len(args):
+        args[args.index(flag) + 1] = value
+    else:
+        args += [flag, value]
+
+
+def config(name, instance=None, force=False, variant=None, gpus=None, port=None):
     """Write the run config of an instance from the recipe.  It is yours to edit afterwards."""
+    from .core import release_name
     r = load(name)
-    instance = instance or name
+    variants = r.get("variants") or {}
+    variant = variant or r.get("default_variant")
+    if variants and variant not in variants:
+        raise Stop("the recipe has no variant %s. Variants: %s" % (variant, ", ".join(variants)))
+    v = variants.get(variant, {})
+    cards = int(v.get("cards") or len(r["config"].get("gpu") or [0]))
+    host_gpus = [int(g) for g in gpus.split(",")] if gpus else list(range(cards))
+    if len(host_gpus) != cards or len(set(host_gpus)) != cards:
+        raise Stop("variant %s is for %d card(s); --gpus %s names %d" % (variant, cards, gpus, len(set(host_gpus))))
+    instance = instance or (name if not variants or variant == r.get("default_variant") else "%s-%s" % (name, variant))
     path = config_path(instance)
     if os.path.exists(path) and not force:
         raise Stop("%s is there already and may hold your changes. --force writes the recipe's config over it." % path)
     for d in ("configs", "logs", "profiles"):
         os.makedirs(data_dir(d), exist_ok=True)
-    write_json(path, json.loads(fill(json.dumps(r["config"]), places(r, instance))))
-    from .core import release_name
-    write_json(path[:-5] + ".kit.json", {"recipe": name, "geometry": r["geometry"], "release": release_name(),
-                                        "host_gpus": r.get("host_gpus", [0, 1, 2, 3]), "restart": "no"})
-    say("wrote %s\n      %s  (the kit's own settings: release %s, cards, restart)\nStart it with: ./kit serve start %s"
-        % (path, path[:-5] + ".kit.json", release_name(), instance))
+    c = json.loads(fill(json.dumps(r["config"]), places(r, instance)))
+    for key in v.get("drop", []):
+        c.pop(key, None)
+    c.update(v.get("set", {}))
+    for flag, value in sorted(v.get("args", {}).items()):
+        set_arg(c["args"], flag, value)
+    if "env" in v:
+        c["env"] = dict(v["env"])
+    c["gpu"] = list(range(cards))            # inside the container the cards count from 0
+    if port:
+        c["port"] = int(port)
+    write_json(path, c)
+    write_json(path[:-5] + ".kit.json", {"recipe": name, "variant": variant or "", "geometry": r["geometry"],
+                                        "release": release_name(), "host_gpus": host_gpus, "restart": "no"})
+    ctx = c["args"][c["args"].index("--max-context") + 1] if "--max-context" in c["args"] else "?"
+    say("wrote %s\n      %s" % (path, path[:-5] + ".kit.json"))
+    say("  %s on host card(s) %s, %s requests at once, context %s, port %s, release %s" % (
+        variant or "config", ",".join(str(g) for g in host_gpus), c.get("parallel", "?"), ctx, c.get("port"), release_name()))
+    if v.get("about"):
+        say("  " + v["about"])
+    say("Start it with: ./kit serve start %s" % instance)
 
 
 def main(argv):
@@ -338,7 +371,10 @@ def main(argv):
             p.add_argument("--dry-run", action="store_true", help="print the steps, run nothing")
             p.add_argument("--no-verify", action="store_true", help="do not read the source files for their checksums")
         if w == "config":
-            p.add_argument("--instance")
+            p.add_argument("--instance", help="the name of the config and of its container")
+            p.add_argument("--variant", help="one of the recipe's variants (./kit model list shows them)")
+            p.add_argument("--gpus", help="the host's cards for it, for example 1,2,3 (default: 0 and up)")
+            p.add_argument("--port", type=int)
             p.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
     if a.what == "check":
@@ -348,9 +384,11 @@ def main(argv):
     elif a.what == "lock":
         lock(a.name)
     elif a.what == "config":
-        config(a.name, a.instance, a.force)
+        config(a.name, a.instance, a.force, a.variant, a.gpus, a.port)
     else:
         for n in names():
             r = load(n)
             say("%-34s %-11s %s" % (n, r["geometry"], r.get("about", "")))
+            for vn, v in (r.get("variants") or {}).items():
+                say("    --variant %-9s %s" % (vn, v.get("about", "")))
     return 0
