@@ -299,13 +299,16 @@
         st._runs = runs;
         const start = () => go('serve.start', { instance: n, mock: val('s-mock-' + n), replace: val('s-replace-' + n), force: val('s-force-' + n),
           no_wait: val('s-nowait-' + n), restart: val('s-restart-' + n), release: val('s-release-' + n) });
+        const del = button('Delete', () => go('serve.delete', { instance: n }, ['Delete ' + n + '?',
+          'Its config (with your changes to it), its logs and its measured profile are deleted. This cannot be undone. The model, its prepared files and the results of rounds stay.', 'Delete it']), 'danger');
+        st._del = del;
         return h('div', { class: 'inst' },
           h('div', { class: 'row' }, h('span', { class: 'name' }, n), st, runs),
           h('div', { class: 'note' }, instLine(i)),
           h('div', { class: 'row' }, button('Start', start, 'primary'),
             button('Stop', () => go('serve.stop', { instance: n }, ['Stop ' + n + '?', 'Requests that are running are cut off. The config, the logs and the prepared files stay.', 'Stop it']), 'danger'),
             button('Plan', () => go('serve.plan', { instance: n, release: val('s-release-' + n) })),
-            button('Logs', () => go('serve.logs', { instance: n, n: 200 }))),
+            button('Logs', () => go('serve.logs', { instance: n, n: 200 })), del),
           h('details', null, h('summary', null, 'Start options'),
             h('div', { class: 'form' },
               field('Release', h('select', { name: 's-release-' + n }, h('option', { value: '' }, "the config's (" + (i.release || 'current') + ')'), rels.map((r) => h('option', { value: r }, r)))),
@@ -324,6 +327,8 @@
         const i = list(L.instances).find((x) => x.name === st.dataset.inst);
         if (!i) continue;
         st.replaceChildren(instPill(i));
+        st._del.disabled = !(i.state === 'none' || i.state === 'stopped');
+        st._del.title = st._del.disabled ? 'It runs. Stop it first.' : '';
         st._runs.textContent = i.status ? i.status + (i.runs ? ', release ' + i.runs : '') : '';
       }
     });

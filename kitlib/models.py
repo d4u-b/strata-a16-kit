@@ -305,6 +305,13 @@ def config_path(instance):
     return data_dir("configs", instance + ".json")
 
 
+def instances():
+    """The names of the run configs.  Strata's server keeps the chat page's settings beside a config, also as .json."""
+    folder = data_dir("configs")
+    return sorted(f[:-5] for f in (os.listdir(folder) if os.path.isdir(folder) else [])
+                  if f.endswith(".json") and not f.endswith((".kit.json", ".shared-settings.json")))
+
+
 def set_arg(args, flag, value):
     """Give a flag of the engine's argument list another value; add the flag when it is not there."""
     if flag in args and args.index(flag) + 1 < len(args):

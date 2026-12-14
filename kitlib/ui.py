@@ -170,7 +170,7 @@ def state():
 
 
 def instance_state():
-    from . import serve
+    from . import models, serve
     out = run([podman(), "ps", "-a", "--filter", "label=" + serve.LABEL, "--format",
                "{{index .Labels \"%s\"}}|{{.Status}}|{{index .Labels \"strata-a16.release\"}}" % serve.LABEL], check=False, capture=True)
     cont = {}
@@ -178,10 +178,8 @@ def instance_state():
         f = (line.split("|") + ["", ""])[:3]
         cont[f[0]] = {"status": f[1], "release": f[2]}
     rows = []
-    for p in sorted(glob.glob(data_dir("configs", "*.json"))):
-        if p.endswith(".kit.json"):
-            continue
-        name = os.path.basename(p)[:-5]
+    for name in models.instances():
+        p = models.config_path(name)
         c = read_json(p, {}) or {}
         kit = read_json(p[:-5] + ".kit.json", {}) or {}
         args = c.get("args") or []
@@ -370,6 +368,9 @@ def action(name, p):
         if port:
             argv += ["--port", str(port)]
         return "Write the config %s" % (inst or n), argv + flags(p, ("force", "--force")), "model"
+    if name == "serve.delete":
+        inst = word(p, "instance")
+        return "Delete %s" % inst, ["serve", "delete", inst], "serve:" + inst         # (the group of its start)
     if name in ("serve.plan", "serve.start", "serve.stop", "serve.logs"):
         inst = word(p, "instance")
         rel = word(p, "release", need=False)

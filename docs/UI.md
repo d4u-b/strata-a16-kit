@@ -33,7 +33,7 @@ browser remembers it, and the address bar no longer shows it.
 | Section | What you can do |
 |---|---|
 | Overview | See the machine, the release, the images, the cards' memory, what runs. Check the machine (`./kit doctor`). |
-| Serve | Start, stop, plan and read the logs of an instance. Write a new config from a recipe: one engine, or a router of several engines behind one port. |
+| Serve | Start, stop, plan, read the logs of and delete an instance. Write a new config from a recipe: one engine, or a router of several engines behind one port. Give the configs that exist the recipe's present switches. |
 | Models | Check a recipe's files, see the steps, prepare. |
 | Build | Apply the patches, move to a new Strata release, build or load the images, compile the engines, see the releases. |
 | Sync | Make a sync file and download it; upload a file from the other machine and apply it. |
@@ -61,6 +61,12 @@ The way back is the same: Make the answer file on the server's page, download it
 - **One thing at a time, where it matters.** Two builds, two rounds, two syncs or two starts of the same instance
   do not run together: the page says which task is in the way. Looking (plan, logs, check, status) always works.
 - **Stop always works.** An instance can be stopped while its start still waits for the model.
+- **Deleting an instance** removes its config, its logs, its measured profiles, and the chat settings and pictures
+  Strata's server kept beside the config. Then the name is free for a new config. An instance that runs is not
+  deleted: stop it first. The model, its prepared files, the releases and the results of rounds stay. In a terminal:
+  `./kit serve delete <instance>`, with `--dry-run` to see the list first.
+- **After a sync that changes the kit,** start the page again: `./kit ui --stop && ./kit ui --background`. The
+  address stays the same.
 - **The tasks' output** is kept in `out/ui/tasks`, the last 200 of them.
-- **The page asks before** it stops an instance, applies a sync, prepares a model or starts a round.
+- **The page asks before** it stops or deletes an instance, applies a sync, prepares a model or starts a round.
 - **What it cannot do:** edit a config or `site.env` (use an editor), and anything the kit has no command for.

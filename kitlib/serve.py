@@ -10,11 +10,13 @@ import argparse
 import glob
 import json
 import os
+import re
+import shutil
 import time
 
 from .core import Stop, data_dir, models_dir, need_image, podman, read_json, release_name, run, say, site, task_label
 from . import build
-from .models import config_path
+from .models import config_path, instances
 
 LABEL = "strata-a16.instance"
 LIB_DIRS = ("/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib")
@@ -80,9 +82,8 @@ def instance(name):
     cfg_path = config_path(name)
     cfg = read_json(cfg_path)
     if not cfg:
-        have = sorted(os.path.basename(p)[:-5] for p in glob.glob(data_dir("configs", "*.json")) if not p.endswith(".kit.json"))
         raise Stop("there is no config %s. Make one with ./kit model config <recipe> [--instance %s]. Configs: %s"
-                   % (cfg_path, name, ", ".join(have) or "none"))
+                   % (cfg_path, name, ", ".join(instances()) or "none"))
     kit = read_json(cfg_path[:-5] + ".kit.json", {})
     return cfg, kit
 
@@ -263,9 +264,61 @@ def status():
     return 0
 
 
+def own_files(name):
+    """What belongs to this instance and to nothing else, by the names the kit and Strata's server give: the config and
+    what lies beside it, the logs, the measured profiles.  The config comes last, so that a delete that was cut
+    short can be run again.  A log or profile that another instance's config names is not in the list."""
+    others = ""
+    for other in instances():
+        if other != name:
+            with open(config_path(other), errors="replace") as f:
+                others += f.read()
+    n, found = re.escape(name), []
+    for folder, pattern in (("logs", n + r"\.(server|engine|engine\.r\d+)\.log"), ("profiles", n + r"(-r\d+)?-measured\.bin")):
+        for f in sorted(os.listdir(data_dir(folder)) if os.path.isdir(data_dir(folder)) else []):
+            if re.match(pattern + r"\Z", f) and "/%s/%s\"" % (folder, f) not in others:
+                found.append(data_dir(folder, f))
+    for end in (".tool-media", ".shared-settings.json", ".before-switches", ".json.bak", ".json.tmp", ".json.part", ".kit.json.part",
+                ".kit.json", ".json"):
+        found.append(data_dir("configs", name + end))
+    return [p for p in found if os.path.lexists(p)]
+
+
+def delete(name, dry=False):
+    """Delete an instance: its config, logs and measured profiles, and its container when that has ended.  Never a
+    running one.  The model files, the prepared files, the releases and the rounds' results are not its own: they stay."""
+    if not re.match(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\Z", name):
+        raise Stop("%r is not the name of an instance" % name)
+    files = own_files(name)
+    if not files:
+        raise Stop("there is no instance %s. Instances here: %s" % (name, ", ".join(instances()) or "none"))
+    rc = run([podman(), "container", "exists", cname(name)], check=False)      # 0: there, 1: not there, else podman failed
+    have = container(name) if rc == 0 else None
+    if rc not in (0, 1) or (rc == 0 and not have):
+        raise Stop("podman did not say whether %s runs. Nothing was deleted." % name)
+    if have and not have["ours"]:
+        raise Stop("%s was not made by the kit. Nothing was deleted." % cname(name))
+    if have and have["status"] not in ("exited", "stopped", "created", "configured"):
+        raise Stop("%s runs (%s). Stop it first: ./kit serve stop %s. Nothing was deleted." % (name, have["status"], name))
+    if have:
+        say("%s the ended container %s" % ("would remove" if dry else "removed", cname(name)))
+        if not dry:
+            run([podman(), "rm", cname(name)], capture=True)                  # (no -f: one that started meanwhile stays)
+    for p in files:
+        if not dry:
+            shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
+        say("%s %s" % ("would delete" if dry else "deleted", p))
+    say("%s. The model, its prepared files, the releases and the results of rounds stay." % (
+        "Nothing was deleted: this was a dry run" if dry else "The instance %s is gone" % name))
+    return 0
+
+
 def logs(name, lines=40):
-    for label, p in (("server", data_dir("logs", name + ".server.log")),
-                     ("engine", str((read_json(config_path(name), {}) or {}).get("log", "")).replace("/data", data_dir(), 1))):
+    engine = str((read_json(config_path(name), {}) or {}).get("log", "")).replace("/data", data_dir(), 1)
+    root, ext = os.path.splitext(engine)                                       # a router: one log per engine, <log>.r<i>
+    each = sorted(glob.glob(glob.escape(root) + ".r[0-9]*" + ext)) if engine else []
+    for label, p in [("server", data_dir("logs", name + ".server.log")), ("engine", engine)] + \
+            [("engine " + p[len(root) + 2:len(p) - len(ext)], p) for p in each]:
         if p and os.path.exists(p):
             say("--- %s log: %s" % (label, p))
             with open(p, errors="replace") as f:
@@ -291,6 +344,9 @@ def main(argv):
         if w == "logs":
             p.add_argument("-n", type=int, default=40)
     sub.add_parser("status")
+    d = sub.add_parser("delete", help="delete an instance: its config, logs and measured profiles")
+    d.add_argument("instance")
+    d.add_argument("--dry-run", action="store_true", help="show what would go, delete nothing")
     pl = sub.add_parser("plan")
     pl.add_argument("instance")
     pl.add_argument("--release")
@@ -301,6 +357,8 @@ def main(argv):
         return start(a.instance, a.release, a.mock, a.replace, not a.no_wait, a.force, a.restart)
     if a.what == "stop":
         return stop(a.instance)
+    if a.what == "delete":
+        return delete(a.instance, a.dry_run)
     if a.what == "logs":
         return logs(a.instance, a.n)
     return status()

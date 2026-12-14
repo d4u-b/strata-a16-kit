@@ -98,7 +98,7 @@ from the server to the laptop.
 ./kit release list|show
 ./kit model list|check|prepare|lock|config <name>   (config: --variant 4gpu|3gpu|2gpu|1gpu, or --layout 1+3|2+2 for a router)
 ./kit model switches <instance>|--all [--dry-run]   configs that exist already take the recipe's present switches
-./kit serve plan|start|stop|logs <instance> ./kit serve status
+./kit serve plan|start|stop|logs|delete <instance>      ./kit serve status
 ./kit round <instance> [--name N] -- <harness arguments>
 ./kit bundle [--images] [--release]
 ./kit sync make|apply|status|forget         small files after the first bundle (docs/SYNC.md)
