@@ -171,11 +171,18 @@ def need_image(kind):
     return ref
 
 
+def task_label():
+    """The web page (./kit ui) names the task a command runs for.  A container the command starts and waits for
+    carries that name, so that stopping the task stops this container and no other.  Nothing without the page."""
+    t = os.environ.get("KIT_TASK", "")
+    return ["--label", "strata-a16.task=" + t] if re.match(r"^[0-9-]{1,40}$", t) else []
+
+
 def podman_run(image, script_args, mounts, env=None, network=False, extra=None, check=True):
     """One throwaway container: no network unless asked, the image's own entry point replaced by sh.
     mounts: (host path, container path, "ro" or "rw").  Paths come in by bind mounts only: on the server
     podman cp cannot write xattrs and paths of an image's own layers come back after a delete."""
-    cmd = [podman(), "run", "--rm", "--security-opt", "label=disable", "--entrypoint", "sh"]
+    cmd = [podman(), "run", "--rm", "--security-opt", "label=disable", "--entrypoint", "sh"] + task_label()
     if not network:
         cmd += ["--network", "none"]
     for h, c, mode in mounts:

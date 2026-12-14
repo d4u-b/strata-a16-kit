@@ -5,7 +5,7 @@ import re
 import shutil
 import sys
 
-from .core import ROOT, cfg, data_dir, image_id, image_ref, models_dir, out_dir, podman, role, run, say, site, strata_dir
+from .core import ROOT, cfg, data_dir, image_id, image_ref, models_dir, out_dir, podman, role, run, say, site, strata_dir, task_label
 from .serve import card_args, driver_file
 
 MIN_DRIVER = (530, 30, 2)      # the oldest Linux driver that runs CUDA 12.1
@@ -47,7 +47,7 @@ def main(argv):
             if have:
                 test = "cmake --version | head -1 && ninja --version && nvcc --version | tail -1" if kind == "build" else \
                     "python -c 'import sys, numpy; print(sys.version.split()[0], numpy.__version__)'"
-                out = run([podman(), "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "sh",
+                out = run([podman(), "run", "--rm"] + task_label() + ["--network", "none", "--security-opt", "label=disable", "--entrypoint", "sh",
                            ref, "-c", test], check=False, capture=True)
                 add(bool(out), "a container of the %s image starts" % kind,
                     " / ".join((out or "").split("\n")) or "it does not start. On RHEL 8 with runc this can be the seccomp "
@@ -75,7 +75,7 @@ def main(argv):
         if image_id(ref) and devs:
             try:
                 n = [int(d[len("/dev/nvidia"):]) for d in devs]
-                out = run([podman(), "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "sh"]
+                out = run([podman(), "run", "--rm"] + task_label() + ["--network", "none", "--security-opt", "label=disable", "--entrypoint", "sh"]
                           + card_args(n) + [ref, "-c", "nvidia-smi --query-gpu=index,name --format=csv,noheader | wc -l"],
                           check=False, capture=True)
                 add(bool(out) and out.strip().isdigit() and int(out.strip()) == len(n),

@@ -67,6 +67,11 @@ your present server yourself when you want to switch.
 To try a config with no cards and no model, on either machine: `./kit serve start <instance> --mock`. It runs
 Strata's server from the release with its mock engine.
 
+## Without a terminal
+
+`./kit ui --background` serves the kit as a web page: the same commands as buttons, with each command and its
+output shown. It needs only Python and works on the server. [docs/UI.md](docs/UI.md) says how to open it.
+
 ## Later: small files instead of the bundle
 
 The bundle is for the first time. After it, `./kit sync make` writes one file with only what the server lacks:
@@ -96,6 +101,7 @@ from the server to the laptop.
 ./kit round <instance> [--name N] -- <harness arguments>
 ./kit bundle [--images] [--release]
 ./kit sync make|apply|status|forget         small files after the first bundle (docs/SYNC.md)
+./kit ui [--background|--stop|--url]        the same commands as a web page (docs/UI.md)
 ```
 
 `./kit -v <command>` prints every command the kit runs. The kit itself needs Python 3.6 or newer, git, tar and
@@ -112,8 +118,9 @@ images/               build.Containerfile (CUDA 12.1 compiler), run.Containerfil
 models/               one recipe per model
 harness/, results/    the A/B harness and what it measured on 4x A16
 scripts/              the build script that runs in the build image; unpack.sh of a bundle
+ui/                   the web page's three files (kitlib/ui.py serves them)
 site.env              this machine's folders (not in git; see site.env.example)
-out/                  everything that is made (not in git): src, build, releases, images, bundles, sync
+out/                  everything that is made (not in git): src, build, releases, images, bundles, sync, ui
 ```
 
 `site.env` and `out/` never go into a commit. This repository is public: keep host paths, host names, user names

@@ -12,7 +12,7 @@ import json
 import os
 import time
 
-from .core import Stop, data_dir, models_dir, need_image, podman, read_json, release_name, run, say, site
+from .core import Stop, data_dir, models_dir, need_image, podman, read_json, release_name, run, say, site, task_label
 from . import build
 from .models import config_path
 
@@ -207,7 +207,7 @@ def plan(name, rel=None):
     rel = rel or kit.get("release") or release_name()
     rdir = build.need_release(rel, kit.get("geometry"))
     image = need_image("run")
-    p = subprocess.run([podman(), "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "sh",
+    p = subprocess.run([podman(), "run", "--rm"] + task_label() + ["--network", "none", "--security-opt", "label=disable", "--entrypoint", "sh",
                         "-v", "%s:/release:ro" % rdir, "-v", "%s:/data:ro" % data_dir(), "-e", "PYTHONDONTWRITEBYTECODE=1",
                         "-w", "/release/terminal", image, "-c", 'exec python -c "$0" "$1"', PLAN,
                         "/data/configs/%s.json" % name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)

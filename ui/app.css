@@ -146,7 +146,7 @@ details[open] > summary { margin-bottom: 10px; }
 .inst:first-child { border-top: 0; padding-top: 0; }
 .inst .name { font-weight: 650; font-size: 15px; }
 
-.banner { margin: 16px 26px 0; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--critical); color: var(--critical-text); background: var(--surface); }
+.banner { cursor: pointer; margin: 16px 26px 0; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--critical); color: var(--critical-text); background: var(--surface); }
 
 .console { flex: none; height: 38vh; min-height: 180px; display: flex; flex-direction: column; background: var(--console-bg); color: var(--console-ink); border-top: 1px solid var(--line-2); }
 .console-head { display: flex; align-items: center; gap: 10px; padding: 7px 14px; border-bottom: 1px solid #2a2a2a; min-width: 0; }

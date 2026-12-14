@@ -1,0 +1,66 @@
+# The kit as a web page
+
+For when you do not want a terminal. One command starts the page; after that everything is buttons.
+
+```sh
+./kit ui --background        # start it, detached. It prints the address, which ends in ?key=...
+./kit ui --url               # print the address again
+./kit ui --stop              # stop it
+./kit ui                     # or run it in the terminal until Ctrl-C
+```
+
+The page needs nothing but Python's own library (3.6 or newer), so it runs on the server as it is. It loads no
+font, script or picture from anywhere else.
+
+## Opening it
+
+On the laptop, open the printed address in the browser.
+
+On the server the page answers on `127.0.0.1` only. To reach it from your own computer:
+
+- **A tunnel (the safe way):** `ssh -L 8770:127.0.0.1:8770 <server>`, then open `http://127.0.0.1:8770/?key=...`
+  on your computer.
+- **On the network:** `./kit ui --background --host <the server's address>`. Then whoever has the address with the
+  key can run the kit's commands as you, and the key travels unhidden (plain http). Use this only on a network you
+  trust.
+
+Other settings: `--port N` (default 8770; `KIT_UI_PORT` and `KIT_UI_HOST` in `site.env` do the same), `--new-key`
+(old addresses stop working). The key is kept in `out/ui/key`, readable by you only. After the first visit the
+browser remembers it, and the address bar no longer shows it.
+
+## What is on it
+
+| Section | What you can do |
+|---|---|
+| Overview | See the machine, the release, the images, the cards' memory, what runs. Check the machine (`./kit doctor`). |
+| Serve | Start, stop, plan and read the logs of an instance. Write a new config from a recipe: one engine, or a router of several engines behind one port. |
+| Models | Check a recipe's files, see the steps, prepare. |
+| Build | Apply the patches, move to a new Strata release, build or load the images, compile the engines, see the releases. |
+| Sync | Make a sync file and download it; upload a file from the other machine and apply it. |
+| Measure | Start a round, see the arms, read the results. |
+| Tasks | Every command the page ran, with its output. |
+
+**The page has no commands of its own.** Every button runs one `./kit` command. The panel at the bottom shows that
+command and what it printed, so you always see what was done, and you can run the same line in a terminal.
+The page offers only the kit's commands; it cannot run anything else.
+
+## Carrying a sync with the browser
+
+If your computer can open both pages, the browser can carry the file:
+
+1. On the laptop's page: Sync, Make the file, then Download.
+2. On the server's page: Sync, choose that file, Upload, then Apply.
+
+The way back is the same: Make the answer file on the server's page, download it, upload it on the laptop's page.
+
+## Things to know
+
+- **Stopping a task** (the button in the output panel) ends that command and the containers it started for itself,
+  as Ctrl-C in a terminal would. It does not touch an instance that serves. Stopping the page stops its running
+  tasks the same way; what the kit serves on the cards keeps running.
+- **One thing at a time, where it matters.** Two builds, two rounds, two syncs or two starts of the same instance
+  do not run together: the page says which task is in the way. Looking (plan, logs, check, status) always works.
+- **Stop always works.** An instance can be stopped while its start still waits for the model.
+- **The tasks' output** is kept in `out/ui/tasks`, the last 200 of them.
+- **The page asks before** it stops an instance, applies a sync, prepares a model or starts a round.
+- **What it cannot do:** edit a config or `site.env` (use an editor), and anything the kit has no command for.

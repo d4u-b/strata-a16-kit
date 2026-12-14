@@ -414,6 +414,7 @@ class Tasks:
     def __init__(self):
         self.lock = threading.Lock()
         self.live = {}                 # id -> (Popen, record)
+        self.enders = {}               # id -> the thread that ends a task that was asked to stop
         self.n = 0
         os.makedirs(ui_dir("tasks"), exist_ok=True)
         for p in glob.glob(ui_dir("tasks", "*.json")):       # tasks of a page server that is gone
@@ -438,9 +439,10 @@ class Tasks:
             tid = "%s-%03d" % (time.strftime("%Y%m%d-%H%M%S"), self.n % 1000)
             log = open(self.path(tid, ".log"), "wb")
             env = dict(os.environ)
-            env["PYTHONUNBUFFERED"] = "1"
+            env.update({"PYTHONUNBUFFERED": "1", "KIT_TASK": tid})      # containers it starts carry this name (core.task_label)
             p = subprocess.Popen([sys.executable, os.path.join(ROOT, "kit")] + argv, stdout=log, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, cwd=ROOT, env=env, start_new_session=True)
+                                 stdin=subprocess.DEVNULL, cwd=ROOT, env=env, start_new_session=True,
+                                 preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
             log.close()
             rec = {"id": tid, "action": name, "title": title, "group": group or "", "state": "running", "exit": None,
                    "command": "./kit " + " ".join(shlex.quote(a) for a in argv), "started": int(time.time()), "ended": None, "pid": p.pid}
@@ -452,6 +454,9 @@ class Tasks:
     def wait(self, tid):
         p, rec = self.live[tid]
         rc = p.wait()
+        ender = self.enders.pop(tid, None)
+        if ender:                      # asked to stop: it has ended only when its containers are gone too
+            ender.join(60)
         with self.lock:
             rec.update({"exit": rc, "ended": int(time.time()),
                         "state": "stopped" if rec.get("stopping") else "done" if rc == 0 else "failed"})
@@ -459,45 +464,56 @@ class Tasks:
             del self.live[tid]
         self.prune()
 
+    @staticmethod
+    def end(p, tid):
+        """End a task and what it started, nothing else: first as Ctrl-C in a terminal would, then the containers
+        that carry the task's name (a program that is first in its container does not hear a plain stop), then
+        the task's own processes if they are still there."""
+        def group(sig):
+            try:
+                os.killpg(p.pid, sig)
+            except OSError:
+                pass
+        group(signal.SIGINT)
+        try:
+            p.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            pass
+        ids = (run([podman(), "ps", "-q", "--filter", "label=strata-a16.task=" + tid], check=False, capture=True) or "").split()
+        if ids:
+            run([podman(), "stop", "-t", "5"] + ids, check=False, capture=True)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if p.poll() is not None:
+                break
+            group(sig)
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+
     def stop(self, tid):
         with self.lock:
             item = self.live.get(tid)
             if not item:
                 raise Bad("this task is not running")
             p, rec = item
+            if rec.get("stopping"):
+                return dict(rec)
             rec["stopping"] = True
-        try:
-            os.killpg(p.pid, signal.SIGTERM)       # the task and what it started, nothing else
-        except OSError:
-            pass
-
-        def hard():
-            time.sleep(20)
-            if p.poll() is None:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-        threading.Thread(target=hard, daemon=True).start()
-        return rec
+            t = self.enders[tid] = threading.Thread(target=self.end, args=(p, tid), daemon=True)
+        t.start()
+        return dict(rec)
 
     def stop_all(self):
         with self.lock:
-            items = list(self.live.values())
-        for p, rec in items:
-            rec["stopping"] = True
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-            except OSError:
-                pass
-        for p, _rec in items:
-            try:
-                p.wait(timeout=25)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+            items = [(p, rec) for p, rec in self.live.values()]
+            for _p, rec in items:
+                rec["stopping"] = True
+        threads = [threading.Thread(target=self.end, args=(p, rec["id"])) for p, rec in items]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
 
     def record(self, tid):
         with self.lock:

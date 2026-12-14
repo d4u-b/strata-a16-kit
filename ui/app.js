@@ -564,7 +564,7 @@
         h('div', { class: 'full' }, check('r-force', 'Run even when the cards hold memory already')),
         h('div', { class: 'full row' },
           button('Start the round', () => go('round', params(), ['Start the round?', 'A round needs the cards: stop the instance on them first. Nobody else may send requests while it runs.', 'Start']), 'primary'),
-          button('Show the arms', () => go('round', params('--list'))),
+          button('Show the arms', () => go('round', Object.assign(params('--list'), { mock: true, round: '' }))),   // a list starts no engine and needs no card
           h('span', { class: 'note' }, 'Always measure with sampling (--sample): a test with greedy answers only missed a broken switch once.')))
         : h('p', { class: 'note' }, 'A round needs a config. Write one under Serve.')),
       card('Results', 'under the data folder', results)];
@@ -629,6 +629,7 @@
     view = RENDER[v] ? v : 'overview';
     if (location.hash !== '#' + view) history.replaceState(null, '', '#' + view);
     liveFns = [];
+    $('banner').hidden = true;
     $('view').replaceChildren();
     render();
     document.querySelector('.main').scrollTop = 0;
@@ -639,6 +640,8 @@
     $('nav').append(...VIEWS.map(([v, label]) => h('button', { type: 'button', 'data-view': v, onclick: () => show(v) }, label)),
       h('p', { class: 'hint' }, 'Each button runs one ./kit command. The command and what it printed appear at the bottom.'));
     $('c-close').onclick = () => { $('console').hidden = true; };
+    $('banner').onclick = () => { $('banner').hidden = true; };
+    $('banner').title = 'Click to put this away';
     $('c-stop').onclick = async () => {
       if (!Con.id || !(await ask('Stop this task?', 'The command and what it started are ended. What it had finished stays.', 'Stop it'))) return;
       try { await call('POST', '/api/task/' + Con.id + '/stop'); } catch (e) { fail(e); }

@@ -13,7 +13,7 @@ import json
 import os
 import subprocess
 
-from .core import ROOT, Stop, data_dir, models_dir, need_image, podman, read_json, say, sha256_file, write_json
+from .core import ROOT, Stop, data_dir, models_dir, need_image, podman, read_json, say, sha256_file, write_json, task_label
 from . import build
 
 IN_MODELS, IN_DATA = "/models", "/data"
@@ -176,7 +176,7 @@ def in_run_image(rdir, code, arg, write=False, quiet=False):
     image = need_image("run")
     for d in (data_dir(), models_dir()):
         os.makedirs(d, exist_ok=True)
-    cmd = [podman(), "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "sh",
+    cmd = [podman(), "run", "--rm"] + task_label() + ["--network", "none", "--security-opt", "label=disable", "--entrypoint", "sh",
            "-v", "%s:/release:ro" % rdir, "-v", "%s:%s:ro" % (models_dir(), IN_MODELS),
            "-v", "%s:%s:%s" % (data_dir(), IN_DATA, "rw" if write else "ro"),
            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONUNBUFFERED=1", "-w", "/release/terminal",

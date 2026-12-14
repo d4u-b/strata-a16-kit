@@ -10,7 +10,7 @@ import argparse
 import datetime
 import os
 
-from .core import ROOT, Stop, data_dir, models_dir, need_image, podman, release_name, run, say
+from .core import ROOT, Stop, data_dir, models_dir, need_image, podman, release_name, run, say, task_label
 from . import build
 from .serve import card_args, cards_in_use, instance
 
@@ -42,7 +42,7 @@ def main(argv):
     name = a.name or datetime.datetime.now().strftime("round-%Y%m%d-%H%M%S")
     out = data_dir("rounds", name)
     os.makedirs(out, exist_ok=True)
-    cmd = [podman(), "run", "--rm", "--network", "host", "--security-opt", "label=disable", "--entrypoint", "sh",
+    cmd = [podman(), "run", "--rm"] + task_label() + ["--network", "host", "--security-opt", "label=disable", "--entrypoint", "sh",
            "-v", "%s:/release:ro" % rdir, "-v", "%s:/models:ro" % models_dir(), "-v", "%s:/data" % data_dir(),
            "-v", "%s:/harness:ro" % os.path.join(ROOT, "harness"), "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/data/rounds/" + name
            ] + cards + [image, "-c", 'exec python /harness/a16_ab.py "$@"', "a16_ab",
