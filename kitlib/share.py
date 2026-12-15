@@ -12,12 +12,19 @@ which takes minutes at 100K tokens.  For each server the router estimates when t
 
 both slowed by 50 % for each request already running on each of its engines, and one answer longer when all its
 slots are busy.  The lowest time wins.  The router remembers what it sent where (chained hashes of the messages),
-it does not read the cache of the servers.  The speeds come from the servers' own /metrics, or from the config.
+it does not read the cache of the servers.  The speeds come from the servers' answers (their "timings") and
+Strata's /metrics, or from the config.  The servers may be Strata or llama.cpp's llama-server (or another server
+with OpenAI's API).
 
-Python 3.6 or newer, standard library only.  Config and keys: out/share/share.json (never in git, never synced).
+The config is one file to edit by hand, share.conf beside site.env (KIT_SHARE_CONF in site.env moves it).  git
+ignores it and sync files never carry it: it holds keys.  ./kit share server|key|init edit it too, line by line, so
+notes in it stay.  A running router reads it again within 2 s.
+
+Python 3.6 or newer, standard library only.
 """
 import argparse
 import collections
+import configparser
 import hashlib
 import hmac
 import json
@@ -35,7 +42,7 @@ import time
 from http.client import HTTPConnection
 from urllib.parse import urlsplit
 
-from .core import ROOT, Stop, out_dir, read_json, say, write_json
+from .core import ROOT, Stop, out_dir, read_json, say, site, write_json
 
 BYTES_PER_TOKEN = 4.0          # a rough count of the tokens of a request: its JSON's bytes / 4
 OUT_TOKENS = 500               # the answer length the router plans with
@@ -48,6 +55,7 @@ INDEX_MAX = 200000             # message hashes kept
 HEAD_MAX = 65536
 BODY_MAX = 64 << 20
 TRIES = 3
+TOO_LONG = (b"exceeds the context", b"exceeds the available context", b"exceed_context_size", b"context_length_exceeded")
 GEN = ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions", "/completion")
 ROUTED = GEN + ("/v1/messages/count_tokens",)
 HOP = {"host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade",
@@ -60,26 +68,259 @@ def share_dir(*parts):
 
 
 def conf_path():
-    return share_dir("share.json")
+    return os.path.abspath(site("KIT_SHARE_CONF", os.path.join(ROOT, "share.conf")))
 
 
-# ---------------------------------------------------------------- the config
+# ---------------------------------------------------------------- the config: share.conf
 
-def read_conf(need=True):
-    c = read_json(conf_path())
-    if c is None and need:
-        raise Stop("there is no share config yet: ./kit share init")
+TEMPLATE = """# The router of ./kit share: one model name for your team, in front of several servers.
+# Edit this file by hand, or with ./kit share init|server|key.  A running router reads it again within 2 s
+# (host and port count at its next start).  Lines that start with # are notes.  It holds keys: keep it to yourself.
+# More: docs/SHARE.md
+
+[router]
+# the one model name your team uses
+model = {model}
+# where the router answers: 0.0.0.0 = the whole network, 127.0.0.1 = this machine only
+host = {host}
+port = {port}
+# the context to tell the apps, in tokens.  Empty: the smallest of the servers'
+context = {context}
+# the kit's own key (./kit share check, the web page).  Not for teammates.
+kit_key = {kit_key}
+
+# One [server NAME] section for each server behind the name:
+#   url      its address: http://host:port
+#   key      the API key it wants.  Empty or left out: it wants none
+#   model    the model name to send it.  Left out: the name the app sent (a server with one model takes any name)
+#   prefill  its read speed in tok/s, to plan with.  Left out: measured from its answers
+#   decode   its answer speed in tok/s, to plan with.  Left out: measured from its answers
+#   off      yes: leave it out for now (the router sends it nothing)
+#
+# For example:
+# [server server1]
+# url = http://127.0.0.1:8087
+#
+# [server server2]
+# url = http://10.0.0.2:8084
+# key = the-key-it-wants
+
+# Teammates: one line each, name = key.  No line: no key needed, anyone on the network may use the router.
+# ./kit share key add NAME makes a key and writes the line.
+[teammates]
+"""
+SERVER_KEYS = ("url", "key", "model", "prefill", "decode", "off")
+ROUTER_KEYS = ("model", "host", "port", "context", "kit_key")
+YES, NO = ("yes", "true", "on", "1"), ("no", "false", "off", "0", "")
+HEADER = re.compile(r"^\s*\[([^\]]*)\]\s*(?:[#;].*)?$")
+OPTION = re.compile(r"^\s*([^#;\s\[][^=:]*?)\s*[=:]")
+
+
+def parse_conf(text, where):
+    """The config as a dict: model, host, port, context, kit_key, servers [{name, url, key, model, prefill, decode,
+    off}], keys {teammate: key}.  A Stop names what is wrong, with its line."""
+    cp = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(" #", "\t#"), strict=True,
+                                   default_section="--none--")
+    cp.optionxform = str                      # names as written: Alice is not alice
+    try:
+        cp.read_string(text, source=where)
+    except configparser.Error as e:
+        raise Stop("%s does not read: %s" % (where, " ".join(str(e).split())))
+
+    def bad(text):
+        raise Stop("%s: %s" % (where, text))
+
+    def number(sec, key, kind, lo, hi):
+        v = cp.get(sec, key, fallback="").strip()
+        if not v:
+            return None
+        try:
+            n = kind(v)
+        except ValueError:
+            n = None
+        if n is None or not lo <= n <= hi:
+            bad("in [%s], %s = %s: give a number from %s to %s" % (sec, key, v, lo, hi))
+        return n
+    c = {"servers": [], "keys": {}}
+    if not cp.has_section("router"):
+        bad("the [router] section is missing")
+    for sec in cp.sections():
+        if sec == "router":
+            extra = [k for k in cp[sec] if k not in ROUTER_KEYS]
+            if extra:
+                bad("[router] has %s; it takes %s" % (", ".join(extra), ", ".join(ROUTER_KEYS)))
+            c["model"] = cp.get(sec, "model", fallback="").strip() or "hdx-fast"
+            if not NAME.match(c["model"]):
+                bad("in [router], model = %s: letters, digits, '.', '_' and '-' only" % c["model"])
+            c["host"] = cp.get(sec, "host", fallback="").strip() or "0.0.0.0"
+            c["port"] = number(sec, "port", int, 1, 65535) or 8100
+            c["context"] = number(sec, "context", int, 1024, 1 << 24)
+            c["kit_key"] = cp.get(sec, "kit_key", fallback="").strip()
+        elif sec.startswith("server ") or sec == "server":
+            name = sec[7:].strip()
+            if not NAME.match(name):
+                bad("[%s]: a server's name, letters, digits, '.', '_' and '-', comes after the word server: [server server2]" % sec)
+            if any(x["name"] == name for x in c["servers"]):
+                bad("two sections [server %s]" % name)
+            extra = [k for k in cp[sec] if k not in SERVER_KEYS]
+            if extra:
+                bad("[%s] has %s; it takes %s" % (sec, ", ".join(extra), ", ".join(SERVER_KEYS)))
+            url = cp.get(sec, "url", fallback="").strip()
+            if not url:
+                bad("[%s] has no url = http://host:port" % sec)
+            try:
+                url = server_url(url)
+            except Stop as e:
+                bad("in [%s]: %s" % (sec, e))
+            off = cp.get(sec, "off", fallback="").strip().lower()
+            if off not in YES + NO:
+                bad("in [%s], off = %s: yes or no" % (sec, off))
+            model = cp.get(sec, "model", fallback="").strip()
+            if model and not re.match(r"[\x21-\x7e]{1,200}\Z", model):
+                bad("in [%s], model = %s: no spaces" % (sec, model))
+            c["servers"].append({"name": name, "url": url, "key": cp.get(sec, "key", fallback="").strip(), "model": model,
+                                 "prefill": number(sec, "prefill", float, 1, 1e6), "decode": number(sec, "decode", float, 0.1, 1e5),
+                                 "off": off in YES})
+        elif sec == "teammates":
+            for k in cp[sec]:
+                v = cp.get(sec, k).strip()
+                if not NAME.match(k) or k in ("kit", "anyone"):
+                    bad("in [teammates], %r is not a name the router takes (letters, digits, '.', '_', '-'; not kit or anyone)" % k)
+                if v:
+                    c["keys"][k] = v
+        else:
+            bad("[%s]: the file takes [router], [server NAME] and [teammates]" % sec)
+    on = [x for x in c["servers"] if not x["off"]]
+    for i, x in enumerate(on):
+        twin = next((y for y in on[:i] if y["url"] == x["url"]), None)
+        if twin:
+            bad("[server %s] and [server %s] have the same url: one address is one server" % (twin["name"], x["name"]))
+    if len(set(c["keys"].values())) < len(c["keys"]):
+        bad("two teammates have the same key")
     return c
 
 
-def write_conf(c):
-    os.makedirs(share_dir(), exist_ok=True)
-    tmp = conf_path() + ".part"
+def read_conf(need=True):
+    p = conf_path()
+    if not os.path.exists(p) and os.path.exists(share_dir("share.json")):
+        moved_from_json()
+    if not os.path.exists(p):
+        if need:
+            raise Stop("there is no share config yet: ./kit share init writes %s" % p)
+        return None
+    with open(p) as f:
+        return parse_conf(f.read(), p)
+
+
+def write_text(text):
+    p = conf_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".part"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)          # it holds keys
     with os.fdopen(fd, "w") as f:
-        json.dump(c, f, indent=1, sort_keys=True)
-        f.write("\n")
-    os.replace(tmp, conf_path())
+        f.write(text)
+    parse_conf(text, p)                                                       # never write a file that does not read
+    os.replace(tmp, p)
+
+
+def conf_text():
+    with open(conf_path()) as f:
+        return f.read()
+
+
+def sections_of(lines):
+    """[(name, header line, end)]: a section runs to the next header; its end leaves out the notes and empty lines
+    just above that header (they belong to the next section)."""
+    heads = [(i, HEADER.match(ln).group(1).strip()) for i, ln in enumerate(lines) if HEADER.match(ln)]
+    out = []
+    for k, (i, name) in enumerate(heads):
+        end = heads[k + 1][0] if k + 1 < len(heads) else len(lines)
+        if k + 1 < len(heads):
+            while end > i + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith(("#", ";"))):
+                end -= 1
+        else:
+            while end > i + 1 and not lines[end - 1].strip():
+                end -= 1
+        out.append((name, i, end))
+    return out
+
+
+def edit_conf(section, items):
+    """Set (value) or take out (None) options of one section, line by line; the section is added when it is missing.
+    Everything else in the file stays as it is."""
+    lines = conf_text().splitlines()
+    sec = next((x for x in sections_of(lines) if x[0] == section), None)
+    if sec is None:
+        new = ["[%s]" % section] + ["%s = %s" % (k, v) for k, v in items if v is not None]
+        tm = next((x for x in sections_of(lines) if x[0] == "teammates"), None)
+        if section.startswith("server ") and tm:                 # servers go above the teammates and their notes
+            at = tm[1]
+            while at > 0 and lines[at - 1].lstrip().startswith(("#", ";")):
+                at -= 1
+            lines[at:at] = new + [""]
+        else:
+            lines += ([""] if lines and lines[-1].strip() else []) + new
+    else:
+        _name, head, end = sec
+        for k, v in items:
+            at = next((i for i in range(head + 1, end) if OPTION.match(lines[i]) and OPTION.match(lines[i]).group(1) == k), None)
+            if v is None:
+                if at is not None:
+                    del lines[at]
+                    end -= 1
+            elif at is not None:
+                lines[at] = "%s = %s" % (k, v)
+            else:
+                lines.insert(end, "%s = %s" % (k, v))
+                end += 1
+    write_text("\n".join(lines) + "\n")
+
+
+def drop_section(section):
+    lines = conf_text().splitlines()
+    sec = next((x for x in sections_of(lines) if x[0] == section), None)
+    if sec is None:
+        return False
+    _name, head, end = sec
+    while end < len(lines) and not lines[end].strip():
+        end += 1
+    del lines[head:end]
+    write_text("\n".join(lines) + "\n")
+    return True
+
+
+def new_conf(model="hdx-fast", host="0.0.0.0", port=8100, context=None, kit_key=None):
+    write_text(TEMPLATE.format(model=model, host=host, port=port, context=context or "",
+                               kit_key=kit_key or secrets.token_urlsafe(24)))
+
+
+def moved_from_json():
+    """The first version of ./kit share kept its config in out/share/share.json: write it into share.conf once."""
+    old = read_json(share_dir("share.json")) or {}
+    new_conf(old.get("model") or "hdx-fast", old.get("host") or "0.0.0.0", int(old.get("port") or 8100), old.get("context"),
+             old.get("kit_key"))
+    for x in old.get("servers") or []:
+        edit_conf("server " + x["name"], [("url", x["url"]), ("key", x.get("key") or None), ("prefill", x.get("prefill")),
+                                          ("decode", x.get("decode"))])
+    for n, k in sorted((old.get("keys") or {}).items()):
+        edit_conf("teammates", [(n, k)])
+    os.replace(share_dir("share.json"), share_dir("share.json.old"))
+    say("note: the share config moved to %s (the old one is %s)" % (conf_path(), share_dir("share.json.old")))
+
+
+def masked_text():
+    """The file with every key masked: for ./kit share config and the page."""
+    out, sec = [], ""
+    for ln in conf_text().splitlines():
+        m = HEADER.match(ln)
+        if m:
+            sec = m.group(1).strip()
+        o = OPTION.match(ln)
+        if o and (o.group(1) in ("key", "kit_key") or sec == "teammates"):
+            k, v = ln[:o.end()], ln[o.end():].split(" #")[0].split("\t#")[0].strip()      # name =  (or name:)
+            ln = "%s %s" % (k, mask(v) if v else "")
+        out.append(ln)
+    return "\n".join(out)
 
 
 def server_url(url):
@@ -88,6 +329,10 @@ def server_url(url):
     if "://" not in url:
         url = "http://" + url
     u = urlsplit(url)
+    try:
+        u.port
+    except ValueError:
+        raise Stop("the port in %r is not a number from 1 to 65535" % url)
     if u.scheme != "http":
         raise Stop("the router talks plain http to the servers (they are on your network): not %r" % url)
     if not u.hostname:
@@ -197,6 +442,8 @@ class Server(object):
         u = urlsplit(self.url)
         self.host, self.port = u.hostname, u.port or 80
         self.pin_prefill, self.pin_decode = spec.get("prefill"), spec.get("decode")
+        self.send_model = spec.get("model") or ""
+        self.kind = ""                          # strata, llama.cpp, or what the server says it is
         self.bit = Server.BITS[0]
         Server.BITS[0] += 1
         self.alive, self.why, self.since = False, "not asked yet", time.time()
@@ -235,6 +482,7 @@ class Server(object):
                 "model": self.model, "context": self.ctx, "slots": self.slots, "busy": self.busy, "engines": self.engines,
                 "running": self.inflight, "routed": self.routed, "failed": self.failed, "pictures": self.pictures, "cap": self.cap,
                 "prefill": int(round(p)), "decode": round(d, 1), "measured": bool(self.prefill or self.decode),
+                "kind": self.kind, "sends_model": self.send_model,
                 "pinned": bool(self.pin_prefill or self.pin_decode), "key": bool(self.key)}
 
 
@@ -252,7 +500,7 @@ class Share(object):
 
     def load(self, conf):
         """Take a config (again): servers that stay keep what they learned, new ones are asked at once."""
-        specs = conf.get("servers") or []
+        specs = [x for x in conf.get("servers") or [] if not x.get("off")]
         with self.lock:
             keep = []
             for spec in specs:
@@ -261,6 +509,7 @@ class Share(object):
                     old = Server(spec)
                     self.watch(old)
                 old.pin_prefill, old.pin_decode = spec.get("prefill"), spec.get("decode")
+                old.send_model = spec.get("model") or ""
                 keep.append(old)
             for s in self.servers:
                 if s not in keep:
@@ -304,11 +553,27 @@ class Share(object):
         if st != 200 or not isinstance(data, list) or not data:
             return self.down(s, "has no model loaded (it answers %d)" % st if st == 200 else "answers %d" % st)
         m = data[0] if isinstance(data[0], dict) else {}
-        ctx = next((m.get(k) for k in ("context_length", "max_model_len", "max_context_length") if isinstance(m.get(k), int)), 0)
-        created = m.get("created")
-        if (s.created is not None and created != s.created) or (not s.alive and created is None and s.polls):
+        owner = str(m.get("owned_by") or "")
+        s.kind = {"strata": "strata", "llamacpp": "llama.cpp"}.get(owner, owner or "other")
+        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+        ctx = next((v for v in (m.get("context_length"), m.get("max_model_len"), m.get("max_context_length"), meta.get("n_ctx"))
+                    if isinstance(v, int) and v > 0), 0)
+        props = None
+        if s.kind != "strata" and (not ctx or s.polls % METRICS_EVERY == 0):
+            try:                                # llama-server: the context of one slot, and the slots, from /props
+                st2, props = s.ask("/props")
+                props = props if st2 == 200 and isinstance(props, dict) else None
+            except (OSError, ValueError):
+                props = None
+            dgs = (props or {}).get("default_generation_settings")
+            if not ctx and isinstance(dgs, dict) and isinstance(dgs.get("n_ctx"), int):
+                ctx = dgs["n_ctx"]
+        # Strata's "created" is when it started; llama-server's is the time of the question, so for it (and for
+        # others) a start is seen as a server that was down and answers again.
+        created = m.get("created") if s.kind == "strata" else None
+        if (s.created is not None and created != s.created) or (not s.alive and s.polls and s.kind != "strata"):
             self.index.forget(s.bit)            # it started again: its cache is empty
-            log("server %s started again: the conversations it held are read again on their next turn" % s.name)
+            log("server %s started again (or answers again): the conversations it held are read again on their next turn" % s.name)
         if not s.alive:
             s.since = time.time()
             log("server %s is up: %s, context %s" % (s.name, m.get("id"), ctx))
@@ -321,9 +586,11 @@ class Share(object):
             st, d = s.ask("/slots")
             if st == 200 and isinstance(d, list):
                 s.slots, s.busy = len(d), sum(1 for x in d if isinstance(x, dict) and x.get("is_processing"))
+            elif props and isinstance(props.get("total_slots"), int):
+                s.slots, s.busy = props["total_slots"], None      # llama-server --no-slots: how many, not how busy
         except (OSError, ValueError):
             pass
-        if s.polls % METRICS_EVERY == 0:
+        if s.polls % METRICS_EVERY == 0 and s.kind == "strata":
             self.learn(s)
         s.polls += 1
 
@@ -430,8 +697,11 @@ class Share(object):
                     c = read_conf(need=False)
                     if c:
                         self.load(c)
+                        log("took the changed config")
             except OSError:
                 pass
+            except Stop as e:               # edited by hand and it does not read: keep the last config that did
+                log("the changed config does not read, the router keeps the last one: %s" % e)
             st = self.status()
             st.update({"port": port, "host": host})
             try:
@@ -440,14 +710,37 @@ class Share(object):
                 pass
 
 
+TIMINGS = [(k, re.compile(('"%s":\\s*([0-9.eE+-]+)' % k).encode())) for k in
+           ("prompt_n", "prompt_per_second", "predicted_n", "predicted_per_second")]
+
+
+def learn_timings(s, tail):
+    """The speeds in an answer's "timings" (llama-server's field; Strata's server writes it too)."""
+    got = {}
+    for k, rx in TIMINGS:
+        found = rx.findall(tail)
+        if found:
+            try:
+                got[k] = float(found[-1])
+            except ValueError:
+                pass
+    if got.get("prompt_n", 0) >= 512 and got.get("prompt_per_second", 0) > 0:
+        s.prefill = ewma(s.prefill, got["prompt_per_second"])
+    if got.get("predicted_n", 0) >= 32 and got.get("predicted_per_second", 0) > 0:
+        s.decode = ewma(s.decode, got["predicted_per_second"])
+
+
 def ewma(old, new):
     return new if old is None else 0.7 * old + 0.3 * new
 
 
 LOG_LOCK = threading.Lock()
+QUIET = [False]
 
 
 def log(text):
+    if QUIET[0]:
+        return
     with LOG_LOCK:
         sys.stdout.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
         sys.stdout.flush()
@@ -602,7 +895,7 @@ class Handler(socketserver.BaseRequestHandler):
     def forward(self, share, who, path, target, headers, body):
         sock = self.request
         req = None
-        if path in ROUTED:
+        if body[:1] == b"{" and (path in ROUTED or any(x.send_model for x in share.servers)):
             try:
                 req = json.loads(body.decode("utf-8"))
             except ValueError:
@@ -620,8 +913,11 @@ class Handler(socketserver.BaseRequestHandler):
             row.update({"server": s.name, "held": int(held)})
             row["tried"].append(s.name)
             ok = False
+            send = body
+            if s.send_model and isinstance(req, dict) and req.get("model") != s.send_model:
+                send = json.dumps(dict(req, model=s.send_model), ensure_ascii=False).encode("utf-8")   # the name it wants
             try:
-                how = self.relay(share, s, target, headers, body, chain if gen else None, row)
+                how = self.relay(share, s, target, headers, send, chain if gen else None, row)
                 ok = how in ("done", "client left")
             finally:
                 share.done(s, ok)
@@ -702,7 +998,7 @@ class Handler(socketserver.BaseRequestHandler):
                 return "retry"
             if status == 400 and chain is not None:
                 rest = read_small(up, head, rest)
-                if b"exceeds the context" in rest and any(x.alive and x.ctx > s.ctx for x in share.servers):
+                if any(w in rest for w in TOO_LONG) and any(x.alive and x.ctx > s.ctx for x in share.servers):
                     row["refusal"] = (head, rest)              # what the app gets if no larger server takes it
                     return "bigger"
             if 200 <= status < 300 and chain:
@@ -736,6 +1032,7 @@ class Handler(socketserver.BaseRequestHandler):
                 if client in r and client_gone(client):
                     return "client left"
             row.update(usage_of(bytes(tail[-16384:])))
+            learn_timings(s, bytes(tail[-16384:]))
             return "done"
         except OSError:
             return "broken" if sent[0] else "retry"
@@ -858,6 +1155,30 @@ def run_router(conf):
     return 0
 
 
+def probe(spec):
+    """Ask one server now what the router would see, and say it."""
+    QUIET[0] = True
+    try:
+        sh = Share({"servers": []})
+        srv = Server(spec)
+        sh.servers = [srv]
+        try:
+            sh.poll(srv)
+        except Exception as e:      # noqa: BLE001
+            sh.down(srv, "answers in a way the router does not read (%s)" % e.__class__.__name__)
+    finally:
+        QUIET[0] = False
+    if not srv.alive:
+        say("  it does not serve yet: %s" % srv.why)
+        return False
+    say("  it answers: %s server, model %s, context %s tokens for each request, %s" % (
+        srv.kind, srv.model, srv.ctx or "unknown", "%d slot(s), %s busy" % (srv.slots, "?" if srv.busy is None else srv.busy)
+        if srv.slots else "slots unknown"))
+    if srv.kind == "llama.cpp":
+        say("  (the context above is what one request may use: llama-server's context of one slot, from -c and -np)")
+    return True
+
+
 def show(conf, info, st):
     say("%s, the name your team uses:  %s" % ("router" if info else "router (not running)", conf.get("model")))
     if info:
@@ -873,13 +1194,18 @@ def show(conf, info, st):
         say("    none yet:  ./kit share server add server1 http://127.0.0.1:8087")
     for spec in conf.get("servers") or []:
         s = rows.get(spec["name"])
+        if spec.get("off"):
+            say("    %-10s %s  off (off = yes in the config)" % (spec["name"], spec["url"]))
+            continue
         if not s:
             say("    %-10s %s%s" % (spec["name"], spec["url"], "  (with a key)" if spec.get("key") else ""))
             continue
         if s["alive"]:
             busy = "%s of %d slot(s) busy" % (s["busy"] if s["busy"] is not None else "?", s["slots"]) if s["slots"] else "slots unknown"
-            say("    %-10s %s  up: %s, context %s, %s, %d engine(s), plans with %d tok/s reading, %s tok/s answering%s; "
-                "sent %d" % (s["name"], s["url"], s["model"], s["context"], busy, s["engines"], s["prefill"], s["decode"],
+            say("    %-10s %s  up (%s): %s%s, context %s, %s, %d engine(s), plans with %d tok/s reading, %s tok/s answering%s; "
+                "sent %d" % (s["name"], s["url"], s.get("kind") or "?", s["model"],
+                             " (sent as %s)" % s["sends_model"] if s.get("sends_model") else "", s["context"], busy, s["engines"],
+                             s["prefill"], s["decode"],
                              " (pinned)" if s["pinned"] else " (measured)" if s["measured"] else " (until it has measured)",
                              s["routed"]))
         else:
@@ -959,11 +1285,15 @@ def main(argv):
     a.add_argument("name")
     a.add_argument("url", nargs="?", help="for example http://10.0.0.2:8087")
     a.add_argument("--instance", help="an instance of the kit on this machine instead of a URL: its port and key")
-    a.add_argument("--key-file", help="a file with the key that server wants (none: it wants none)")
-    a.add_argument("--prefill", type=float, help="tokens/s it reads at, to plan with before it has measured")
-    a.add_argument("--decode", type=float, help="tokens/s it answers at, to plan with before it has measured")
+    a.add_argument("--key-file", help="a file with the key that server wants")
+    a.add_argument("--no-key", action="store_true", help="it wants no key (takes out the one in the file)")
+    a.add_argument("--model", help="the model name to send it (llama-server with several models); empty: the app's")
+    a.add_argument("--prefill", type=float, help="tokens/s it reads at, to plan with (0: measure it)")
+    a.add_argument("--decode", type=float, help="tokens/s it answers at, to plan with (0: measure it)")
     r = svs.add_parser("remove")
     r.add_argument("name")
+    sc = svs.add_parser("check", help="ask the servers now what they are and how they are")
+    sc.add_argument("name", nargs="?", default="")
     k = sub.add_parser("key", help="the teammates' keys")
     ks = k.add_subparsers(dest="how")
     ka = ks.add_parser("add")
@@ -982,28 +1312,32 @@ def main(argv):
     p.add_argument("name", nargs="?", default="")
     p.add_argument("--address", help="this machine's address as the teammates reach it (default: its host name)")
     sub.add_parser("log")
+    sub.add_parser("config", help="print the config file (keys masked)")
     a = ap.parse_args(argv)
     what = a.what or "status"
 
     if what == "init":
-        old = read_conf(need=False)
-        if old and not a.force:
-            raise Stop("there is a share config already (%s). --force writes it again (servers and keys stay)" % conf_path())
         if not NAME.match(a.model):
             raise Stop("the model name takes letters, digits, '.', '_' and '-': not %r" % a.model)
-        c = dict(old or {})
-        c.update({"model": a.model, "port": a.port, "host": a.host})
-        if a.context:
-            c["context"] = a.context
-        c.setdefault("servers", [])
-        c.setdefault("keys", {})
-        c.setdefault("kit_key", secrets.token_urlsafe(24))           # the kit's own: ./kit share check and the page
-        write_conf(c)
-        say("wrote %s: the name %s on port %d" % (conf_path(), a.model, a.port))
+        old = read_conf(need=False)
+        if old and not a.force:
+            raise Stop("there is a share config already: %s. Edit it, or --force sets the name, host and port in it "
+                       "again (servers and keys stay)" % conf_path())
+        if old:
+            edit_conf("router", [("model", a.model), ("port", str(a.port)), ("host", a.host)] +
+                      ([("context", str(a.context))] if a.context else []))
+        else:
+            new_conf(a.model, a.host, a.port, a.context)
+        say("wrote %s: the name %s on port %d. Open it to see what it takes." % (conf_path(), a.model, a.port))
         say("next:  ./kit share server add server1 http://127.0.0.1:8087      (this machine's instance)")
         say("       ./kit share server add server2 http://<server2>:<port>     (the other server)")
         say("       ./kit share key add <teammate>                             (one key each; none: no key needed)")
         say("       ./kit share start --background")
+        return 0
+    if what == "config":
+        read_conf()
+        say("# %s  (keys masked here; the file has them)" % conf_path())
+        say(masked_text())
         return 0
 
     conf = read_conf()
@@ -1012,15 +1346,18 @@ def main(argv):
         if a.how == "add":
             if not NAME.match(a.name):
                 raise Stop("a server's name takes letters, digits, '.', '_' and '-': not %r" % a.name)
-            key = ""
+            key = None                          # None: as the file has it
             if a.instance:
                 from . import serve, speed
                 ic, _kit = serve.instance(a.instance)
-                url, key = "http://127.0.0.1:%d" % int(ic.get("port") or 8087), speed.key_of(ic)
+                url, key = "http://127.0.0.1:%d" % int(ic.get("port") or 8087), speed.key_of(ic) or ""
             elif a.url:
                 url = server_url(a.url)
             else:
-                raise Stop("give the server's address (for example http://10.0.0.2:8087) or --instance <name>")
+                old = next((x for x in conf["servers"] if x["name"] == a.name), None)
+                if not old:
+                    raise Stop("give the server's address (for example http://10.0.0.2:8087) or --instance <name>")
+                url = old["url"]
             if a.key_file:
                 try:
                     key = open(a.key_file).read().strip()
@@ -1032,33 +1369,42 @@ def main(argv):
                             os.remove(a.key_file)
                         except OSError:
                             pass
-            servers = [x for x in conf.get("servers") or [] if x["name"] != a.name]
-            twin = next((x for x in servers if server_url(x["url"]) == url), None)
+            if a.no_key:
+                key = ""
+            twin = next((x for x in conf["servers"] if x["name"] != a.name and x["url"] == url and not x["off"]), None)
             if twin:
                 raise Stop("server %s has that address already: one address is one server (its engines are counted "
                            "from its own /metrics)" % twin["name"])
-            spec = {"name": a.name, "url": url}
-            if key:
-                spec["key"] = key
+            items = [("url", url)]
+            if key is not None:
+                items.append(("key", key or None))
+            if a.model is not None:
+                items.append(("model", a.model or None))
             for f in ("prefill", "decode"):
-                if getattr(a, f):
-                    spec[f] = getattr(a, f)
-            servers.append(spec)
-            conf["servers"] = servers
-            write_conf(conf)
-            say("server %s: %s%s%s" % (a.name, url, ", with its key" if key else "",
-                                        ". The running router takes it within 2 s" if info else ""))
+                if getattr(a, f) is not None:
+                    items.append((f, ("%g" % getattr(a, f)) if getattr(a, f) > 0 else None))
+            edit_conf("server " + a.name, items)
+            spec = next(x for x in read_conf()["servers"] if x["name"] == a.name)
+            say("server %s: %s%s%s, in %s" % (a.name, url, ", with its key" if spec["key"] else "",
+                                             ", sent the model name %s" % spec["model"] if spec["model"] else "", conf_path()))
+            probe(spec)
+            if info:
+                say("  The running router takes it within 2 s.")
             return 0
         if a.how == "remove":
-            if not any(x["name"] == a.name for x in conf.get("servers") or []):
-                raise Stop("no server %r" % a.name)
-            conf["servers"] = [x for x in conf.get("servers") or [] if x["name"] != a.name]
-            write_conf(conf)
+            if not drop_section("server " + a.name):
+                raise Stop("no server %r in %s" % (a.name, conf_path()))
             say("server %s removed%s" % (a.name, "; requests running there finish" if info else ""))
             return 0
-        raise Stop("./kit share server add <name> <url> | remove <name>")
+        if a.how == "check":
+            for spec in conf["servers"]:
+                if not a.name or spec["name"] == a.name:
+                    say("server %s: %s%s" % (spec["name"], spec["url"], "  (off)" if spec["off"] else ""))
+                    probe(spec)
+            return 0
+        raise Stop("./kit share server add <name> <url> | remove <name> | check [name]")
     if what == "key":
-        keys = conf.setdefault("keys", {})
+        keys = conf["keys"]
         if a.how == "add":
             if not NAME.match(a.name):
                 raise Stop("a teammate's name takes letters, digits, '.', '_' and '-': not %r" % a.name)
@@ -1066,16 +1412,17 @@ def main(argv):
                 raise Stop("%r is a name the router uses itself (for ./kit share check, or for no key): choose another" % a.name)
             if a.name in keys:
                 raise Stop("%s has a key already. To make a new one: ./kit share key remove %s, then add" % (a.name, a.name))
-            keys[a.name] = "sk-%s-%s" % (re.sub(r"[^a-z0-9]", "", conf.get("model", "").lower())[:12] or "share", secrets.token_urlsafe(24))
-            write_conf(conf)
-            say("a key for %s. Give it only to them; ./kit share pi %s prints their Pi config with it." % (a.name, a.name))
-            say("  %s" % keys[a.name])
+            key = "sk-%s-%s" % (re.sub(r"[^a-z0-9]", "", conf.get("model", "").lower())[:12] or "share", secrets.token_urlsafe(24))
+            edit_conf("teammates", [(a.name, key)])
+            say("a key for %s, written in %s. Give it only to them; ./kit share pi %s prints their Pi config with it."
+                % (a.name, conf_path(), a.name))
+            say("  %s" % key)
             return 0
         if a.how == "remove":
-            if keys.pop(a.name, None) is None:
+            if a.name not in keys:
                 raise Stop("no teammate %r" % a.name)
-            write_conf(conf)
-            say("%s's key is removed%s" % (a.name, "; with no key left, anyone on the network may use the router" if not keys else ""))
+            edit_conf("teammates", [(a.name, None)])
+            say("%s's key is removed%s" % (a.name, "; with no key left, anyone on the network may use the router" if len(keys) == 1 else ""))
             return 0
         for n in sorted(keys):
             say("  %-16s %s" % (n, mask(keys[n])))
@@ -1092,8 +1439,9 @@ def main(argv):
             return run_router(conf)
         os.makedirs(share_dir(), exist_ok=True)
         logf = open(share_dir("share.log"), "ab")
+        env = dict(os.environ, KIT_SHARE_CONF=conf_path(), KIT_OUT=out_dir())     # as found here: the router runs in the kit's folder
         pr = subprocess.Popen([sys.executable, os.path.join(ROOT, "kit"), "share", "start"], stdout=logf, stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL, cwd=ROOT, start_new_session=True)
+                              stdin=subprocess.DEVNULL, cwd=ROOT, start_new_session=True, env=env)
         for _ in range(40):
             time.sleep(0.25)
             got = running()

@@ -2,3 +2,5 @@ out/
 site.env
 __pycache__/
 *.pyc
+share.conf
+share.conf.part

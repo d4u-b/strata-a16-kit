@@ -2,13 +2,17 @@
 
 `./kit share` runs a small router on this machine. Your team's apps talk to one address with one model name, for
 example `hdx-fast`. The router sends each request on to one of your servers and passes the answer back as it comes.
-The servers can be instances of the kit on this machine and Strata servers on other machines.
+The servers can be instances of the kit on this machine, Strata servers on other machines, and llama.cpp's
+`llama-server`.
 
 ```
    Pi, other apps  ──>  router on server1, port 8100, model "hdx-fast"
                           ├─>  server1: the kit's instance (one engine, or a router of 2+2 or 1+3 cards)
-                          └─>  server2: Strata on its own card
+                          └─>  server2: llama-server or Strata on its own card
 ```
+
+Its settings are in one file you can edit by hand: `share.conf`, beside `site.env` (see [The config
+file](#the-config-file)).
 
 It is plain Python with no extra packages, like the rest of the kit. It runs on the server's own Python 3.6.
 
@@ -48,9 +52,80 @@ requests: who sent them, which server took them, and how much of each prompt the
 Pick a port your network lets through to server1. Without root you cannot open a new one in the firewall. The port
 LiteLLM used works once LiteLLM is stopped (`--port 4000`, its default).
 
-The router stops when server1 restarts. Start it again with `./kit share start --background`. Its config, with the
-keys, is in `out/share/share.json` (only you can read it, git ignores it, sync files never carry it). Its log is
+`server add` asks the server at once and says what it found: Strata or llama.cpp, its model, its context and its
+slots. `./kit share server check` asks all of them again, also when the router is stopped.
+
+Instead of the commands you can write the same in `share.conf` (next section). The commands only change the lines
+they are about, so your notes in the file stay.
+
+The router stops when server1 restarts. Start it again with `./kit share start --background`. Its log is
 `out/share/share.log`: one line per request.
+
+## The config file
+
+`./kit share init` writes `share.conf` beside `site.env`, with a note on every line. Edit it with any editor. A
+running router reads it again within 2 seconds (`host` and `port` count at its next start). Only you can read it,
+git ignores it and sync files never carry it: it holds the keys. `KIT_SHARE_CONF=/some/path` in `site.env` puts it
+elsewhere.
+
+```ini
+[router]
+model = hdx-fast          # the one name your team uses
+host = 0.0.0.0            # 0.0.0.0: the whole network; 127.0.0.1: this machine only
+port = 8100
+context =                 # empty: the smallest of the servers'
+kit_key = …               # the kit's own key, for ./kit share check and the page; not for teammates
+
+[server server1]          # the kit's instance on this machine
+url = http://127.0.0.1:8087
+
+[server server2]          # the A2 box, llama-server
+url = http://10.0.0.2:8084
+key = the-key-it-was-started-with      # llama-server --api-key; leave the line out when it has none
+# model = qwen4                        # the name to send it; left out: the name the app sent
+# prefill = 400                        # tok/s, to plan with; left out: measured from its answers
+# decode = 30
+# off = yes                            # leave it out for now: the router sends it nothing
+
+[teammates]               # one line each, name = key; no line: anyone on the network may use the router
+alice = sk-hdxfast-…
+bob = sk-hdxfast-…
+```
+
+A note starts with `#`, on its own line or after a value (with a space before the `#`). Names take letters,
+digits, `.`, `_` and `-`. You can write a teammate's key yourself; `./kit share key add NAME` makes a long random
+one. `./kit share config` prints the file with the keys masked.
+
+When the file has a mistake, the router keeps running with the last version that read well. `./kit share status` and
+the Share page say what is wrong and on which line, for example `in [router], port = 81oo: give a number from 1 to
+65535`, or a line it does not know (`adress = …`).
+
+The first version of `./kit share` kept its config in `out/share/share.json`. The first command after the update
+writes it into `share.conf` and keeps the old file as `share.json.old`.
+
+## A llama-server behind the name
+
+The router talks to llama.cpp's `llama-server` the same way as to Strata. From the server it reads:
+
+- its model and its context per request (`/v1/models`, or `/props` on older versions). llama-server divides its
+  context `-c` between its slots `-np`: `-c 131072 -np 1` gives one request 128K, `-c 131072 -np 2` gives each 64K.
+  The team's context is the smallest of all servers, so check this number in `./kit share server check`.
+- its slots and how many are busy (`/slots`; with `--no-slots`, only how many from `/props`).
+- its speeds, from the `timings` that llama-server puts at the end of each answer. Until it has answered a request
+  with a long prompt, the router plans with 800 tok/s reading and 50 tok/s answering. A slow card that never gets a
+  request is never measured: set `prefill` and `decode` for it in the file.
+
+It sends the key as `Authorization: Bearer …`, which `--api-key` accepts. llama-server with one model takes any model
+name, so `hdx-fast` works. A llama-server with several models (its router mode) wants one of its own names: set
+`model =` for it.
+
+llama-server does not say when it started. The router notices a restart when the server stops answering and then
+answers again, and forgets what that server held. A restart quicker than 2 seconds is not seen; the next turn of each
+conversation there is then read in full once.
+
+How many conversations a llama-server keeps in its cache depends on its slots and `--cache-ram`. The router assumes
+it keeps every conversation it was sent. With one slot it may keep only the last one, and a teammate's next turn is
+then read in full there. The Share page's Requests table shows how much of each prompt was cached.
 
 ## The two modes
 
@@ -123,9 +198,9 @@ are busy, the time grows by one more answer. The fastest one wins.
 - A conversation's next turn finds its earlier turns on the server that read them, so it goes back there. Moving a
   100K-token conversation costs minutes, so it moves only when its server is down or far busier than the others.
 - A new conversation, or a short one, goes to the server that is free and fast.
-- The speeds come from each server's `/metrics` (Strata's own figures of the last requests). Until a server has
-  answered a few requests, the router plans with 800 tok/s reading and 50 tok/s answering. `--prefill` and `--decode`
-  on `server add` set them by hand.
+- The speeds come from Strata's `/metrics` and from the `timings` in each answer (llama-server). Until a server has
+  answered a few requests, the router plans with 800 tok/s reading and 50 tok/s answering. `prefill` and `decode` in
+  the file (or on `server add`) set them by hand.
 - The router remembers which messages it sent where (a hash of each message, about 200,000 of them). It does not see
   the servers' caches. When a server starts again, the router forgets what that server held.
 - A prompt longer than a server's context does not go there. When a server answers that a prompt is too long for its
@@ -152,9 +227,11 @@ and skip the router. To stop that, set `"host": "127.0.0.1"` in the instance's c
 | Command | What it does |
 |---|---|
 | `./kit share init [--model NAME] [--port N] [--host H] [--context N] [--force]` | write the config (default `hdx-fast`, port 8100, the whole network) |
-| `./kit share server add NAME URL [--key-file F] [--prefill N] [--decode N]` | a server behind the name; again with the same name changes it |
+| `./kit share server add NAME URL [--key-file F \| --no-key] [--model M] [--prefill N] [--decode N]` | a server behind the name; again with the same name changes only what is given |
 | `./kit share server add NAME --instance INST` | an instance of the kit on this machine: its port and its key |
 | `./kit share server remove NAME` | requests running there finish |
+| `./kit share server check [NAME]` | ask the servers now what they are: kind, model, context, slots |
+| `./kit share config` | print `share.conf` with the keys masked |
 | `./kit share key add NAME` / `key remove NAME` / `key list` | the teammates' keys (`list` masks them) |
 | `./kit share start [--background]` / `stop` | the router (the servers keep running when it stops) |
 | `./kit share status [--json]` | the servers, their state, the last requests |
@@ -162,7 +239,8 @@ and skip the router. To stop that, set `"host": "127.0.0.1"` in the instance's c
 | `./kit share pi NAME [--address HOST]` | the teammate's Pi config |
 | `./kit share log` | the end of the router's log |
 
-A running router takes a changed config (servers, keys) within 2 seconds. Requests that are running go on.
+A running router takes a changed config (servers, keys) within 2 seconds, from the commands or from your editor.
+Requests that are running go on.
 
 ## What was tested
 
@@ -183,4 +261,13 @@ Everything here ran on the laptop, not on the A16 or A2 cards. The details are i
   CPU per token with one stream and about 120 µs with 24 at once. At 10 streams of 60 tok/s that is under a tenth of
   one core.
 
-Not tested: Pi itself, the real servers, and long runs.
+- In front of a stand-in that answers as llama-server does (written from llama.cpp's source, `tools/server`, not a
+  real llama-server) next to a Strata stand-in: the router read it as llama.cpp with its context, slots and model,
+  four teammates at once kept their conversations on one server each, later turns on it were cached, its speeds
+  were learned from its `timings`, `model =` changed the name it got, a 150K prompt went to the 256K server,
+  `off = yes` sent it nothing, `--no-slots` and a restart were handled.
+- The config file: the commands kept notes written by hand, a file with a mistake was named with its line while the
+  router kept the last good one, `./kit share config` masked every key, and the old `share.json` moved into
+  `share.conf`.
+
+Not tested: Pi itself, a real llama-server, the real servers, and long runs.

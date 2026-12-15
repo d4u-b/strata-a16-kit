@@ -109,7 +109,7 @@ from the server to the laptop.
 ./kit bundle [--images] [--release]
 ./kit sync make|apply|status|forget         small files after the first bundle (docs/SYNC.md)
 ./kit ui [--background|--stop|--url]        the same commands as a web page (docs/UI.md)
-./kit share init|server|key|start|stop|status|check|pi   one model name for the team (docs/SHARE.md)
+./kit share init|server|key|start|stop|status|check|pi|config   one model name for the team, its settings in share.conf (docs/SHARE.md)
 ```
 
 `./kit -v <command>` prints every command the kit runs. The kit itself needs Python 3.6 or newer, git, tar and

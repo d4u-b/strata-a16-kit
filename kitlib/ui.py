@@ -188,14 +188,19 @@ def tune_state(name):
 def share_state():
     """The Share page: the router's config (keys masked), whether it runs, and what it says about its servers."""
     from . import share
-    conf = share.read_conf(need=False)
+    try:
+        conf = share.read_conf(need=False)
+    except Stop as e:                  # the file was edited by hand and does not read: say why, change nothing
+        info, st = share.status_now(None)
+        return {"conf": True, "broken": str(e), "path": share.conf_path(), "running": info, "status": st}
     if conf is None:
-        return {"conf": False}
+        return {"conf": False, "path": share.conf_path()}
     info, st = share.status_now(conf)
     return {"conf": True, "model": conf.get("model"), "port": conf.get("port"), "host": conf.get("host"),
             "context": conf.get("context"), "address": share.address_of(info, conf),
             "servers": [{"name": x["name"], "url": x["url"], "key": bool(x.get("key")), "prefill": x.get("prefill"),
-                         "decode": x.get("decode")} for x in conf.get("servers") or []],
+                         "decode": x.get("decode"), "model": x.get("model"), "off": x.get("off")}
+                        for x in conf.get("servers") or []],
             "teammates": [{"name": n, "key": share.mask(k)} for n, k in sorted((conf.get("keys") or {}).items())],
             "running": info, "status": st, "path": share.conf_path()}
 
@@ -548,11 +553,20 @@ def share_action(name, p):
             os.write(fd, key.encode())
             os.close(fd)
             argv += ["--key-file", path]
+        model = str(p.get("model") or "").strip()
+        if model:
+            if not re.match(r"^[\x21-\x7e]{1,200}$", model):
+                raise Bad("a model name has no spaces")
+            argv += ["--model", model]
         for f in ("prefill", "decode"):
             v = number(p, f, 1, 100000)
             if v:
                 argv += ["--" + f, str(v)]
         return "Add the server %s" % n, argv, "share"
+    if name == "share.server.check":
+        return "Ask the servers", ["share", "server", "check"], None
+    if name == "share.config":
+        return "The config file", ["share", "config"], None
     if name == "share.server.remove":
         n = word(p, "name", share.NAME)
         return "Remove the server %s" % n, ["share", "server", "remove", n], "share"
