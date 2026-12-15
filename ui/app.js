@@ -1230,11 +1230,14 @@
       const srvRows = list(d.servers).map((x) => {
         const v = live[x.name];
         const state = x.off ? h('span', { class: 'muted' }, 'off (in the file)') : !on ? h('span', { class: 'muted' }, '–') : !v ? h('span', { class: 'muted' }, 'not asked yet')
-          : v.alive ? h('span', null, pill('good', 'check', 'Up'), v.kind ? h('span', { class: 'muted' }, '  ' + v.kind) : '')
+          : v.alive ? h('span', null, v.loaded === false ? pill('warn', '…', 'Up, model not loaded') : pill('good', 'check', 'Up'),
+            v.kind ? h('span', { class: 'muted' }, '  ' + v.kind + (v.router_mode ? ', router mode' : '')) : '',
+            v.router_mode ? h('div', { class: 'note' }, 'its model ' + v.model + (v.loaded === false ? ' (the first request loads it)' : '')
+              + (list(v.others).length ? '; also: ' + list(v.others).join(', ') : '')) : '')
           : h('span', null, pill('bad', '!', 'Down'), h('div', { class: 'note' }, v.why));
         return h('tr', null, h('td', null, h('strong', null, x.name)), h('td', null, h('code', null, x.url), x.key ? h('span', { class: 'muted' }, '  with a key') : '',
-            x.model ? h('div', { class: 'note' }, 'sent as ' + x.model) : ''),
-          h('td', null, state), h('td', { class: 'num' }, v && v.context ? ctxK(v.context) : '–'),
+            x.model || (v && v.sends_model) ? h('div', { class: 'note' }, 'sent as ' + (x.model || v.sends_model)) : ''),
+          h('td', null, state), h('td', { class: 'num' }, v && v.context ? (v.context_guessed ? 'about ' : '') + ctxK(v.context) : '–'),
           h('td', { class: 'num' }, v && v.slots ? (v.busy === null ? '?' : v.busy) + ' of ' + v.slots : '–'), h('td', { class: 'num' }, v ? v.engines : '–'),
           h('td', { class: 'num' }, v ? num(v.prefill) + ' / ' + v.decode + (v.pinned ? ' (set)' : v.measured ? '' : ' (until measured)') : '–'),
           h('td', { class: 'num' }, v ? num(v.routed) : '–'),

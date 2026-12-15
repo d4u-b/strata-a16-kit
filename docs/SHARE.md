@@ -116,8 +116,22 @@ The router talks to llama.cpp's `llama-server` the same way as to Strata. From t
   request is never measured: set `prefill` and `decode` for it in the file.
 
 It sends the key as `Authorization: Bearer …`, which `--api-key` accepts. llama-server with one model takes any model
-name, so `hdx-fast` works. A llama-server with several models (its router mode) wants one of its own names: set
-`model =` for it.
+name, so `hdx-fast` works.
+
+**Router mode** (llama-server started with presets or `--models-dir`, several models behind one port) is read too.
+Its `/v1/models` lists every model with its status and command line. The router uses:
+
+- the model named by `model =` in the server's section, else the one whose name (or alias) is the team's name, else
+  the first one that is loaded. When the team's name is not one of its models, the router sends that model's own name.
+  A `model =` that it does not have marks the server down, with the names it has.
+- its context per request from `meta.n_ctx` (`--ctx-size` divided by `--parallel`). The `context_length` it lists is
+  the model's trained length (1M for Qwen4), not what a request may use. For a model that is not loaded the router
+  works it out from the command line and shows "about".
+- its slots from `/slots?model=NAME&autoload=false`: asking never makes llama-server load a model.
+- A model that is not loaded stays up, but the router plans 2 minutes for the load, so the other servers take the
+  requests while they can. The first request it gets loads the model.
+- llama-server starts each model as a process of its own, on a new port each time. A model that loads again, or is
+  unloaded, counts as a restart: the router forgets what that server held.
 
 llama-server does not say when it started. The router notices a restart when the server stops answering and then
 answers again, and forgets what that server held. A restart quicker than 2 seconds is not seen; the next turn of each
@@ -322,8 +336,14 @@ Everything here ran on the laptop, not on the A16 or A2 cards. The details are i
   nothing; a mode with an instance that has no config, an unknown server or a mistake in the file was named. What
   holds the cards was checked with made-up cards only: the laptop has none. The same on the page: add modes with the
   form, switch with the mock engine, remove a mode.
+- llama-server in router mode, as a stand-in written from llama.cpp's `server-models.cpp` and shaped like a real one's
+  `/v1/models` (two presets, one loaded): the router read its context per request (128000, not the 1M trained length),
+  its slots and how many were busy, and its other model. It sent the model's own name when the team's name differed.
+  For a model that was not loaded, it worked out the context from the command line and never made it load from its
+  polls. It sent new conversations to the other server meanwhile, and saw a load and an unload as restarts. A
+  `model =` it does not have was shown as down with the names it has.
 - The config file: the commands kept notes written by hand, a file with a mistake was named with its line while the
   router kept the last good one, `./kit share config` masked every key, and the old `share.json` moved into
   `share.conf`.
 
-Not tested: Pi itself, a real llama-server, the real servers, and long runs.
+Not tested here: Pi itself, a real llama-server, the real servers, and long runs.

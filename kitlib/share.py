@@ -40,7 +40,7 @@ import sys
 import threading
 import time
 from http.client import HTTPConnection
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from .core import ROOT, Stop, out_dir, read_json, say, site, write_json
 
@@ -55,6 +55,7 @@ INDEX_MAX = 200000             # message hashes kept
 HEAD_MAX = 65536
 BODY_MAX = 64 << 20
 TRIES = 3
+LOAD_S = 120.0                 # what the router plans for a llama-server that must load its model first
 TOO_LONG = (b"exceeds the context", b"exceeds the available context", b"exceed_context_size", b"context_length_exceeded")
 GEN = ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions", "/completion")
 ROUTED = GEN + ("/v1/messages/count_tokens",)
@@ -666,6 +667,57 @@ class Index(object):
 
 # ---------------------------------------------------------------- the servers
 
+def status_of(m):
+    st = m.get("status")
+    return str((st.get("value") if isinstance(st, dict) else st) or "").lower()
+
+
+def pick_model(data, wanted, router_mode):
+    """(the entry of /v1/models the router uses, whether it was found by name).  By name first (model = of the server,
+    then the team's name; ids and aliases), else in router mode the first loaded one, else the first."""
+    for w in wanted:
+        for x in data:
+            if x.get("id") == w or w in (x.get("aliases") or []):
+                return x, True
+    loaded = [x for x in data if status_of(x) == "loaded"] if router_mode else []
+    return (loaded or data)[0], False
+
+
+def arg_of(args, *names):
+    """The value of a flag in a command line (a list): --ctx-size 4096 or --ctx-size=4096."""
+    a = [str(x) for x in args] if isinstance(args, list) else []
+    for i, x in enumerate(a):
+        for n in names:
+            if x == n and i + 1 < len(a):
+                return a[i + 1]
+            if x.startswith(n + "="):
+                return x.split("=", 1)[1]
+    return None
+
+
+def context_of(kind, m):
+    """(the context one request may use, guessed): Strata's context_length is that; llama-server's context_length is
+    the model's trained length, its meta.n_ctx is one slot's context (of a loaded model).  For a model llama-server has
+    not loaded, the command line says it: --ctx-size divided by --parallel, unless the cache is unified."""
+    meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+    keys = {"strata": (m.get("context_length"), m.get("max_model_len"), m.get("max_context_length"), meta.get("n_ctx")),
+            "llama.cpp": (meta.get("n_ctx"),)}.get(kind, (m.get("max_model_len"), m.get("context_length"),
+                                                          m.get("max_context_length"), meta.get("n_ctx")))
+    ctx = next((v for v in keys if isinstance(v, int) and not isinstance(v, bool) and v > 0), 0)
+    if ctx or kind != "llama.cpp":
+        return ctx, False
+    args = (m.get("status") or {}).get("args") if isinstance(m.get("status"), dict) else None
+    try:
+        c, n = int(arg_of(args, "-c", "--ctx-size") or 0), int(arg_of(args, "-np", "--parallel") or 0)
+    except ValueError:
+        return 0, False
+    flags = [str(x) for x in args or []]
+    unified = any(x in ("-kvu", "--kv-unified") for x in flags) and not any(x in ("-no-kvu", "--no-kv-unified") for x in flags)
+    if c <= 0:
+        return 0, False
+    return (c if unified or n <= 1 else c // n), True
+
+
 class Server(object):
     BITS = [0]
 
@@ -675,7 +727,9 @@ class Server(object):
         self.host, self.port = u.hostname, u.port or 80
         self.pin_prefill, self.pin_decode = spec.get("prefill"), spec.get("decode")
         self.send_model = spec.get("model") or ""
+        self.auto_model = ""                    # a llama-server in router mode: its own name for the model, when the team's is not one
         self.kind = ""                          # strata, llama.cpp, or what the server says it is
+        self.router_mode, self.loaded, self.others, self.ctx_guess = False, True, [], False
         self.bit = Server.BITS[0]
         Server.BITS[0] += 1
         self.alive, self.why, self.since = False, "not asked yet", time.time()
@@ -693,6 +747,9 @@ class Server(object):
 
     def running(self):
         return max(self.inflight, self.busy or 0)
+
+    def name_to_send(self):
+        return self.send_model or self.auto_model
 
     def ask(self, path, timeout=3.0):
         """(status, JSON or None) of a GET."""
@@ -714,7 +771,8 @@ class Server(object):
                 "model": self.model, "context": self.ctx, "slots": self.slots, "busy": self.busy, "engines": self.engines,
                 "running": self.inflight, "routed": self.routed, "failed": self.failed, "pictures": self.pictures, "cap": self.cap,
                 "prefill": int(round(p)), "decode": round(d, 1), "measured": bool(self.prefill or self.decode),
-                "kind": self.kind, "sends_model": self.send_model,
+                "kind": self.kind, "sends_model": self.send_model or self.auto_model, "router_mode": self.router_mode,
+                "loaded": self.loaded, "others": self.others, "context_guessed": self.ctx_guess,
                 "pinned": bool(self.pin_prefill or self.pin_decode), "key": bool(self.key)}
 
 
@@ -782,16 +840,27 @@ class Share(object):
         if st in (401, 403):
             return self.down(s, "wants another key (it answers %d): ./kit share server add %s <url> --key-file ..." % (st, s.name))
         data = (d or {}).get("data") if isinstance(d, dict) else None
-        if st != 200 or not isinstance(data, list) or not data:
+        data = [x for x in data if isinstance(x, dict)] if isinstance(data, list) else None
+        if st != 200 or not data:
             return self.down(s, "has no model loaded (it answers %d)" % st if st == 200 else "answers %d" % st)
-        m = data[0] if isinstance(data[0], dict) else {}
-        owner = str(m.get("owned_by") or "")
+        owner = str(data[0].get("owned_by") or "")
         s.kind = {"strata": "strata", "llamacpp": "llama.cpp"}.get(owner, owner or "other")
-        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
-        ctx = next((v for v in (m.get("context_length"), m.get("max_model_len"), m.get("max_context_length"), meta.get("n_ctx"))
-                    if isinstance(v, int) and v > 0), 0)
+        # llama-server in router mode lists every model it can run, each with its status and command line
+        s.router_mode = s.kind == "llama.cpp" and any(isinstance(x.get("status"), dict) and "args" in x["status"] for x in data)
+        m, named = pick_model(data, [w for w in (s.send_model, self.model) if w], s.router_mode)
+        if s.router_mode and s.send_model and not (m.get("id") == s.send_model or s.send_model in (m.get("aliases") or [])):
+            return self.down(s, "llama-server has no model %s (model = in [server %s]); its models: %s"
+                             % (s.send_model, s.name, ", ".join(str(x.get("id")) for x in data)[:300]))
+        state = status_of(m)
+        s.others = [str(x.get("id")) for x in data if x is not m][:12] if s.router_mode else []
+        s.auto_model = "" if not s.router_mode or s.send_model or named else str(m.get("id") or "")
+        if s.router_mode and state in ("failed", "error") or (isinstance(m.get("status"), dict) and m["status"].get("failed")):
+            return self.down(s, "llama-server could not load its model %s (status %s, exit code %s)"
+                             % (m.get("id"), state, m["status"].get("exit_code") if isinstance(m.get("status"), dict) else "?"))
+        s.loaded = state in ("", "loaded")
+        ctx, s.ctx_guess = context_of(s.kind, m)
         props = None
-        if s.kind != "strata" and (not ctx or s.polls % METRICS_EVERY == 0):
+        if s.kind != "strata" and not s.router_mode and (not ctx or s.polls % METRICS_EVERY == 0):
             try:                                # llama-server: the context of one slot, and the slots, from /props
                 st2, props = s.ask("/props")
                 props = props if st2 == 200 and isinstance(props, dict) else None
@@ -801,21 +870,28 @@ class Share(object):
             if not ctx and isinstance(dgs, dict) and isinstance(dgs.get("n_ctx"), int):
                 ctx = dgs["n_ctx"]
         # Strata's "created" is when it started; llama-server's is the time of the question, so for it (and for
-        # others) a start is seen as a server that was down and answers again.
-        created = m.get("created") if s.kind == "strata" else None
+        # others) a start is seen as a server that was down and answers again.  In router mode llama-server starts
+        # each model as a process of its own, on a new port each time: a new port, or a model not loaded, is a start.
+        created = m.get("created") if s.kind == "strata" else \
+            "%s %s" % (state, arg_of((m.get("status") or {}).get("args"), "--port")) if s.router_mode else None
         if (s.created is not None and created != s.created) or (not s.alive and s.polls and s.kind != "strata"):
             self.index.forget(s.bit)            # it started again: its cache is empty
             log("server %s started again (or answers again): the conversations it held are read again on their next turn" % s.name)
         if not s.alive:
             s.since = time.time()
-            log("server %s is up: %s, context %s" % (s.name, m.get("id"), ctx))
+            log("server %s is up: %s, context %s%s" % (s.name, m.get("id"), ctx, "" if s.loaded else " (its model is not loaded: the first request loads it)"))
         s.alive, s.why, s.created, s.model, s.ctx = True, "", created, str(m.get("id") or ""), int(ctx or 0)
         lim = m.get("limit") if isinstance(m.get("limit"), dict) else {}
         s.cap = int(lim.get("output") or 0) if isinstance(lim.get("output"), int) else 0
         mods = (m.get("architecture") or {}).get("input_modalities") if isinstance(m.get("architecture"), dict) else None
         s.pictures = isinstance(mods, list) and "image" in mods
         try:
-            st, d = s.ask("/slots")
+            if s.router_mode and not s.loaded:
+                st, d = 0, None                 # it would answer "not loaded" (autoload=false: never load it from here)
+            elif s.router_mode:
+                st, d = s.ask("/slots?model=%s&autoload=false" % quote(str(m.get("id") or ""), safe=""))
+            else:
+                st, d = s.ask("/slots")
             if st == 200 and isinstance(d, list):
                 s.slots, s.busy = len(d), sum(1 for x in d if isinstance(x, dict) and x.get("is_processing"))
             elif props and isinstance(props.get("total_slots"), int):
@@ -858,6 +934,8 @@ class Share(object):
         t = (max(0.0, tokens - held) / p + OUT_TOKENS / d) * slow
         if s.slots and s.running() >= s.slots:
             t += OUT_TOKENS / d
+        if not s.loaded:
+            t += LOAD_S                         # llama-server loads the model at the first request
         return t
 
     def choose(self, chain, tokens, skip, bigger=0):
@@ -1127,7 +1205,7 @@ class Handler(socketserver.BaseRequestHandler):
     def forward(self, share, who, path, target, headers, body):
         sock = self.request
         req = None
-        if body[:1] == b"{" and (path in ROUTED or any(x.send_model for x in share.servers)):
+        if body[:1] == b"{" and (path in ROUTED or any(x.name_to_send() for x in share.servers)):
             try:
                 req = json.loads(body.decode("utf-8"))
             except ValueError:
@@ -1146,8 +1224,9 @@ class Handler(socketserver.BaseRequestHandler):
             row["tried"].append(s.name)
             ok = False
             send = body
-            if s.send_model and isinstance(req, dict) and req.get("model") != s.send_model:
-                send = json.dumps(dict(req, model=s.send_model), ensure_ascii=False).encode("utf-8")   # the name it wants
+            want = s.name_to_send()
+            if want and isinstance(req, dict) and req.get("model") != want:
+                send = json.dumps(dict(req, model=want), ensure_ascii=False).encode("utf-8")   # the name it wants
             try:
                 how = self.relay(share, s, target, headers, send, chain if gen else None, row)
                 ok = how in ("done", "client left")
@@ -1387,11 +1466,11 @@ def run_router(conf):
     return 0
 
 
-def probe(spec):
-    """Ask one server now what the router would see, and say it."""
+def probe(spec, model=""):
+    """Ask one server now what the router would see, and say it.  model: the team's name."""
     QUIET[0] = True
     try:
-        sh = Share({"servers": []})
+        sh = Share({"servers": [], "model": model})
         srv = Server(spec)
         sh.servers = [srv]
         try:
@@ -1403,9 +1482,14 @@ def probe(spec):
     if not srv.alive:
         say("  it does not serve yet: %s" % srv.why)
         return False
-    say("  it answers: %s server, model %s, context %s tokens for each request, %s" % (
-        srv.kind, srv.model, srv.ctx or "unknown", "%d slot(s), %s busy" % (srv.slots, "?" if srv.busy is None else srv.busy)
-        if srv.slots else "slots unknown"))
+    say("  it answers: %s server%s, model %s%s, context %s tokens for each request%s, %s" % (
+        srv.kind, " in router mode" if srv.router_mode else "", srv.model,
+        "" if srv.loaded else " (not loaded now: the first request loads it)", srv.ctx or "unknown",
+        " (from its command line)" if srv.ctx_guess else "",
+        "%d slot(s), %s busy" % (srv.slots, "?" if srv.busy is None else srv.busy) if srv.slots else "slots unknown"))
+    if srv.router_mode:
+        say("  its other models: %s. The router uses %s%s; model = NAME in [server %s] chooses another."
+            % (", ".join(srv.others) or "none", srv.model, " and sends that name" if srv.auto_model else "", srv.name))
     if srv.kind == "llama.cpp":
         say("  (the context above is what one request may use: llama-server's context of one slot, from -c and -np)")
     return True
@@ -1434,8 +1518,9 @@ def show(conf, info, st):
             continue
         if s["alive"]:
             busy = "%s of %d slot(s) busy" % (s["busy"] if s["busy"] is not None else "?", s["slots"]) if s["slots"] else "slots unknown"
-            say("    %-10s %s  up (%s): %s%s, context %s, %s, %d engine(s), plans with %d tok/s reading, %s tok/s answering%s; "
-                "sent %d" % (s["name"], s["url"], s.get("kind") or "?", s["model"],
+            say("    %-10s %s  up (%s%s): %s%s%s, context %s, %s, %d engine(s), plans with %d tok/s reading, %s tok/s answering%s; "
+                "sent %d" % (s["name"], s["url"], s.get("kind") or "?", ", router mode" if s.get("router_mode") else "", s["model"],
+                             "" if s.get("loaded", True) else " (not loaded: the first request loads it)",
                              " (sent as %s)" % s["sends_model"] if s.get("sends_model") else "", s["context"], busy, s["engines"],
                              s["prefill"], s["decode"],
                              " (pinned)" if s["pinned"] else " (measured)" if s["measured"] else " (until it has measured)",
@@ -1659,7 +1744,7 @@ def main(argv):
             spec = next(x for x in read_conf()["servers"] if x["name"] == a.name)
             say("server %s: %s%s%s, in %s" % (a.name, url, ", with its key" if spec["key"] else "",
                                              ", sent the model name %s" % spec["model"] if spec["model"] else "", conf_path()))
-            probe(spec)
+            probe(spec, conf.get("model"))
             if info:
                 say("  The running router takes it within 2 s.")
             return 0
@@ -1672,7 +1757,7 @@ def main(argv):
             for spec in conf["servers"]:
                 if not a.name or spec["name"] == a.name:
                     say("server %s: %s%s" % (spec["name"], spec["url"], "  (off)" if spec["off"] else ""))
-                    probe(spec)
+                    probe(spec, conf.get("model"))
             return 0
         raise Stop("./kit share server add <name> <url> | remove <name> | check [name]")
     if what == "key":
