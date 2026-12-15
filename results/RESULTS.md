@@ -405,3 +405,11 @@ check 29.4, the drafts 4.0, the commit 0.3. The cards' layers run one after the 
 The server's owner reports **53 tok/s decode and 829 tok/s prefill** on one A16 with the switches that the recipe's `1gpu` variant has now:
 3 requests at once, 128K context, 2,000 experts on the card. The kit has no log of it: the prompts, the temperature, the number of requests
 and the speed before the change were not noted. `./kit speed <instance>` on a 1-card instance would give a line to compare with.
+
+## Four cards: reported from the server (2026-12-15)
+
+The server's owner tested with `./kit speed` and found two changes to `m_fast` faster: layers 11 / 11 / 11 / 7 in place of
+12 / 12 / 12 / 4, and `STRATA_P2P_HANDOFF=1` (the direct hand-over, alone about +1.5% before the expert split). The recipe's `4gpu` has
+both since then. The figures and the memory of the cards with this split have not reached the kit; `./kit sync make` on the server
+brings the speed tests.
+

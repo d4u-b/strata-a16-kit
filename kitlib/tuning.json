@@ -50,14 +50,15 @@
    "what": "How many of the model's layers each card holds, for example 12/12/12/4. The last card also holds the output head and the draft layer. Automatic: the engine divides them by memory.",
    "default": "automatic",
    "verdict": "measured",
-   "a16": "12/12/12/4 against an even 10 a card: +28% with four requests, the same for one. 11/11/11/7 read long prompts about 12% faster.",
+   "a16": "In use: 11/11/11/7, which the server's owner found faster than 12/12/12/4 on 2026-12-15 (with the direct hand-over; the figures did not reach the kit). Earlier: 12/12/12/4 against an even 10 a card, +28% with four requests and the same for one; 11/11/11/7 read long prompts about 12% faster.",
    "needs": {
     "cards": 2
    },
    "try": [
     "auto",
+    "11/11/11/7",
     "12/12/12/4",
-    "11/11/11/7"
+    "10/11/11/8"
    ]
   },
   {
@@ -224,8 +225,8 @@
    "type": "switch",
    "what": "The result of one card goes straight into the next card's memory, not through system memory.",
    "default": "off",
-   "verdict": "no gain",
-   "a16": "About +1.5%, inside the noise.",
+   "verdict": "in use",
+   "a16": "In use in the 4-card recipe: with layers 11/11/11/7 the server's owner found it faster on 2026-12-15 (figures not in the kit). Alone, before the expert split: about +1.5%, inside the noise.",
    "needs": {
     "cards": 2
    }

@@ -34,8 +34,8 @@ several requests at once; memory and caches; one card. Each says what it does an
 splits over cards on a 1-card engine).
 
 ```sh
-./kit tune q4 layers=11/11/11/7 spec=4 --dry-run    # what would change
-./kit tune q4 layers=11/11/11/7 spec=4              # change it. The config before is kept as q4.before-tune
+./kit tune q4 layers=12/12/12/4 spec=4 --dry-run    # what would change
+./kit tune q4 layers=12/12/12/4 spec=4              # change it. The config before is kept as q4.before-tune
 ./kit tune q4 spec=recipe                           # one setting back to the recipe's value
 ./kit tune q4 spec=default                          # take it out: the engine's own choice
 ./kit tune q4 --recipe                              # every setting back

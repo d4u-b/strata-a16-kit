@@ -97,7 +97,7 @@
    "python": "from strata_control import qwen4_family as Q; Q.write_uniform_profile(OUTPUT)"
   }
  ],
- "config_note": "The setting that was fastest in round 14 on 4x A16 (m_fast). Every A16 switch is opt-in in the engine; take a line out of env and that part runs as upstream does. Never set STRATA_VHEAD_BITPLANE=1 here (wrong text, round 9).",
+ "config_note": "Round 14's fastest setting on 4x A16 (m_fast), with layers 11/11/11/7 and the direct hand-over (STRATA_P2P_HANDOFF), which the server's owner found faster on 2026-12-15. Every A16 switch is opt-in in the engine; take a line out of env and that part runs as upstream does. Never set STRATA_VHEAD_BITPLANE=1 here (wrong text, round 9).",
  "config": {
   "exe": "{engine}/strata",
   "args": [
@@ -165,11 +165,12 @@
    "STRATA_GU_NT512": "0",
    "STRATA_MOE_SPLIT": "1",
    "STRATA_MOE_SPLIT_BATCH": "0",
-   "STRATA_COMMIT_OVERLAP": "1"
+   "STRATA_COMMIT_OVERLAP": "1",
+   "STRATA_P2P_HANDOFF": "1"
   },
   "parallel": 4,
   "vram_reserve_mib": 512,
-  "layer_split": "12,24,36",
+  "layer_split": "11,22,33",
   "engine_ready_s": 2400,
   "vision": {
    "exe": "{engine}/strata-vision",
@@ -187,7 +188,7 @@
  "variants": {
   "4gpu": {
    "cards": 4,
-   "about": "4 cards, 4 requests at once, 256K context. The setting measured fastest in round 14 (m_fast)."
+   "about": "4 cards, 4 requests at once, 256K context, layers 11/11/11/7. Round 14's fastest setting (m_fast) with two changes the server's owner found faster on 2026-12-15: layers 11/11/11/7 in place of 12/12/12/4, and the direct hand-over between cards (STRATA_P2P_HANDOFF)."
   },
   "3gpu": {
    "cards": 3,
