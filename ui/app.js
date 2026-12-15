@@ -44,7 +44,7 @@
   let L = { instances: [], cards: [], tasks: [] };
   let view = 'overview';
   let liveFns = [];
-  const VIEWS = [['overview', 'Overview'], ['serve', 'Serve'], ['tune', 'Tune'], ['models', 'Models'], ['build', 'Build'],
+  const VIEWS = [['overview', 'Overview'], ['serve', 'Serve'], ['tune', 'Tune'], ['share', 'Share'], ['models', 'Models'], ['build', 'Build'],
     ['sync', 'Sync'], ['measure', 'Measure'], ['tasks', 'Tasks']];
 
   const num = (n) => Number(n).toLocaleString('en-US');
@@ -1097,7 +1097,116 @@
     return [head('Tasks', 'Every command this page ran, with its output. They are kept in out/ui/tasks.'), card('Recent', null, box)];
   }
 
-  const RENDER = { overview: vOverview, serve: vServe, tune: vTune, models: vModels, build: vBuild, sync: vSync, measure: vMeasure, tasks: vTasks };
+  // ---------------------------------------------------------------- Share: one name for the team (./kit share)
+  const SH = { data: null, error: '' };
+  async function loadShare() {
+    try { SH.data = await call('GET', '/api/share'); SH.error = ''; } catch (e) { SH.error = e.message; }
+  }
+  function vShare() {
+    const lead = head('Share', 'One model name for your team, in front of the instance on this machine and the servers on other machines. '
+      + 'A conversation\'s next turn goes back to the server that holds it in its cache. Details: docs/SHARE.md.');
+    const box = h('div', { class: 'stack' }, card('The name', null, h('p', { class: 'note' }, 'Loading…')));
+    // The forms are made once; every few seconds only the parts that show the router's state are drawn again,
+    // so that what is being typed stays.
+    let shape = null;                              // 'error', 'none' (no config) or 'conf': what the box holds now
+    const P = {};
+    const initForm = () => card('The name', 'no config yet', h('div', { class: 'form' },
+      field('The one name the team uses', h('input', { type: 'text', name: 'sh-model', value: 'hdx-fast' })),
+      field('Port', h('input', { type: 'number', name: 'sh-port', value: '8100', min: '1024', max: '65535' })),
+      h('div', { class: 'full row' }, button('Write the config', () => go('share.init', { model: val('sh-model'), port: val('sh-port') }), 'primary'))));
+    const build = () => {
+      const insts = list(L.instances);
+      P.top = h('div');
+      P.servers = h('div');
+      P.mates = h('div');
+      P.reqs = h('div');
+      P.teamSub = h('span', { class: 'sub' });
+      const instSel = h('select', { name: 'sh-inst' }, h('option', { value: '' }, 'an address (beside)'), insts.map((i) => h('option', { value: i.name }, i.name + ' (port ' + i.port + ')')));
+      P.add = h('details', null, h('summary', null, 'Add a server'), h('div', { class: 'form' },
+        field('Name', h('input', { type: 'text', name: 'sh-sname', placeholder: 'server1' })),
+        field('An instance on this machine', instSel),
+        field('Or its address', h('input', { type: 'text', name: 'sh-url', placeholder: 'http://10.0.0.2:8087' })),
+        field('Its API key (if it wants one)', h('input', { type: 'password', name: 'sh-skey', autocomplete: 'off' })),
+        field('Read speed to plan with, tok/s (optional)', h('input', { type: 'number', name: 'sh-pre', min: '1' })),
+        field('Answer speed to plan with, tok/s (optional)', h('input', { type: 'number', name: 'sh-dec', min: '1' })),
+        h('div', { class: 'full row' }, button('Add', () => go('share.server.add', { name: val('sh-sname'), instance: val('sh-inst'), url: val('sh-url'), key: val('sh-skey'), prefill: val('sh-pre'), decode: val('sh-dec') }), 'primary'),
+          h('span', { class: 'note' }, 'One address is one server, also a router of the kit with several engines (its engines are counted). The router takes a change within 2 s.'))));
+      const team = h('section', { class: 'card' }, h('header', null, h('h2', null, 'Teammates'), P.teamSub), P.mates,
+        h('div', { class: 'form' },
+          field('A teammate', h('input', { type: 'text', name: 'sh-mate', placeholder: 'alice' })),
+          field('This machine\'s address for them (for the Pi config)', h('input', { type: 'text', name: 'sh-addr', placeholder: 'its host name' })),
+          h('div', { class: 'full row' }, button('Make a key', () => go('share.key.add', { name: val('sh-mate') }), 'primary'),
+            h('span', { class: 'note' }, 'The key appears once in the output below the page, and in the Pi config. Pi reads it from ~/.pi/agent/models.json.'))));
+      return [card('The name', SH.data.path, P.top), card('Servers', 'behind the name', P.servers, P.add), team, card('Requests', 'newest first', P.reqs)];
+    };
+    const fill = (d) => {
+      const st = d.status || {};
+      const on = !!d.running;
+      const live = {};
+      for (const x of list(st.servers)) live[x.name] = x;
+      const up = list(st.servers).filter((x) => x.alive).length;
+      const dl = h('dl', { class: 'facts' });
+      fact(dl, 'Model name', h('strong', null, d.model));
+      fact(dl, 'Address', h('code', null, d.address), on ? '' : h('span', { class: 'muted' }, '  (when it runs)'));
+      fact(dl, 'Context', st.context ? num(st.context) + ' tokens' + (d.context ? ' (set in the config)' : ' (the smallest server\'s)') : '–');
+      if (st.totals) fact(dl, 'Requests', num(st.totals.requests) + (st.totals.retried ? ', ' + st.totals.retried + ' sent on to a second server' : '') + (st.totals.refused ? ', ' + st.totals.refused + ' with a wrong key' : ''));
+      P.top.replaceChildren(dl, h('div', { class: 'row' },
+        on ? pill(up ? 'good' : 'warn', up ? 'check' : '!', up ? 'Running, ' + up + ' of ' + list(d.servers).length + ' server(s) up' : 'Running, no server answers')
+          : pill('idle', '', 'Not running'),
+        on ? button('Stop', () => go('share.stop', {}, ['Stop the router?', 'Requests that are running through it are cut off. The servers behind it keep running.', 'Stop']))
+          : button('Start', () => go('share.start', {}), 'primary'),
+        on ? button('Send one request', () => go('share.check', {})) : null,
+        button('Status as text', () => go('share.status', {}))));
+      const srvRows = list(d.servers).map((x) => {
+        const v = live[x.name];
+        const state = !on ? h('span', { class: 'muted' }, '–') : !v ? h('span', { class: 'muted' }, 'not asked yet')
+          : v.alive ? pill('good', 'check', 'Up') : h('span', null, pill('bad', '!', 'Down'), h('div', { class: 'note' }, v.why));
+        return h('tr', null, h('td', null, h('strong', null, x.name)), h('td', null, h('code', null, x.url), x.key ? h('span', { class: 'muted' }, '  with a key') : ''),
+          h('td', null, state), h('td', { class: 'num' }, v && v.context ? ctxK(v.context) : '–'),
+          h('td', { class: 'num' }, v && v.slots ? (v.busy === null ? '?' : v.busy) + ' of ' + v.slots : '–'), h('td', { class: 'num' }, v ? v.engines : '–'),
+          h('td', { class: 'num' }, v ? num(v.prefill) + ' / ' + v.decode + (v.pinned ? ' (set)' : v.measured ? '' : ' (until measured)') : '–'),
+          h('td', { class: 'num' }, v ? num(v.routed) : '–'),
+          h('td', null, button('Remove', () => go('share.server.remove', { name: x.name }, ['Remove the server ' + x.name + '?', 'Requests running there finish. New ones go to the other servers.', 'Remove']), 'small')));
+      });
+      P.servers.replaceChildren(srvRows.length ? table(['Name', 'Address', 'State', 'Context', 'Busy', 'Engines', 'Plans with tok/s (read / answer)', 'Sent', ''], srvRows)
+        : h('p', { class: 'note' }, 'No server yet. Add this machine\'s instance first, then the other server.'));
+      if (!srvRows.length) P.add.open = true;
+      const mates = list(d.teammates);
+      P.teamSub.textContent = mates.length ? 'each with a key' : 'no keys: anyone on the network may use it';
+      P.mates.replaceChildren(mates.length ? table(['Name', 'Key', ''], mates.map((m) => h('tr', null, h('td', null, h('strong', null, m.name)), h('td', null, h('code', null, m.key)),
+        h('td', null, h('div', { class: 'row' }, button('Pi config', () => go('share.pi', { name: m.name, address: val('sh-addr') }), 'small'),
+          button('Remove', () => go('share.key.remove', { name: m.name }, ['Remove the key of ' + m.name + '?', 'Their requests are refused within 2 s.', 'Remove']), 'small'))))))
+        : '');
+      const recent = list(st.recent);
+      P.reqs.replaceChildren(recent.length ? table(['Time', 'Who', 'API', 'Server', 'Status', 'Prompt, about', 'Cached', 'Answer', 'Took'], recent.slice(0, 25).map((r) => h('tr', null,
+        h('td', { class: 'num' }, when(r.time)), h('td', null, r.who), h('td', null, h('code', null, r.path.replace('/v1/', ''))),
+        h('td', null, r.server || '–', r.tried && r.tried.length > 1 ? h('span', { class: 'muted' }, ' (after ' + r.tried.slice(0, -1).join(', ') + ')') : ''),
+        h('td', { class: 'num' }, r.status), h('td', { class: 'num' }, num(r.tokens)),
+        h('td', { class: 'num' }, r.cached !== null && r.cached !== undefined && r.prompt ? Math.round(100 * r.cached / r.prompt) + '%' : '–'),
+        h('td', { class: 'num' }, r.out === null || r.out === undefined ? '–' : num(r.out)), h('td', { class: 'num' }, r.took + ' s'))))
+        : h('p', { class: 'note' }, on ? 'No request yet.' : 'Start the router to see its requests.'));
+    };
+    const draw = () => {
+      if (view !== 'share') return;
+      const d = SH.data;
+      const want = SH.error ? 'error' : !d ? null : d.conf ? 'conf' : 'none';
+      if (!want) return;
+      if (want !== shape) {
+        shape = want;
+        if (want === 'error') box.replaceChildren(card('The name', null, errNote(SH.error)));
+        else if (want === 'none') box.replaceChildren(initForm());
+        else box.replaceChildren(...build());
+      }
+      if (want === 'conf') fill(d);
+    };
+    const refresh = async () => { await loadShare(); draw(); };
+    liveFns.push(refresh);
+    if (SH.data) { const was = view; view = 'share'; draw(); view = was; }   // at once: the page keeps what was typed (keep())
+    setTimeout(refresh, 0);
+    return [lead, box];
+  }
+
+  const RENDER = { overview: vOverview, serve: vServe, tune: vTune, share: vShare, models: vModels, build: vBuild, sync: vSync, measure: vMeasure, tasks: vTasks };
 
   // Keep what was typed or ticked when the page is drawn again after a task.
   function keep(fn) {

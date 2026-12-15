@@ -23,6 +23,8 @@ HELP = """strata-a16-kit
   ./kit sync make|apply|status|forget  after that: one small file with only what the other machine lacks
   ./kit round ...                   a measurement round with the harness
   ./kit ui [--background|--stop]    the same commands as a web page (docs/UI.md)
+  ./kit share init|server|key|start|stop|status|check|pi   one model name for the team, in front of
+                                    this machine's instance and other servers (docs/SHARE.md)
 
   -v before the command prints every command the kit runs.  Details: README.md, docs/
 """
@@ -72,6 +74,9 @@ def main(argv):
         if cmd == "ui":
             from . import ui
             return ui.main(rest)
+        if cmd == "share":
+            from . import share
+            return share.main(rest)
         if cmd == "round":
             from . import rounds
             return rounds.main(rest)

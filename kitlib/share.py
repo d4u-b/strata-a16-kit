@@ -1,0 +1,1143 @@
+"""./kit share: one model name for the team, in front of several Strata servers (on this machine and on others).
+
+A small router.  The team's apps (Pi, an OpenAI or Anthropic client) talk to one address with one model name, for
+example hdx-fast.  The router sends each request on to one of the servers and passes the answer back as it comes,
+byte for byte.
+
+Which server.  A conversation's next turn goes back to the server that read its last turn: that server still holds
+the conversation in its cache and reads only the new part.  Another server would read the whole conversation again,
+which takes minutes at 100K tokens.  For each server the router estimates when the answer would be done:
+
+    time = (prompt tokens it does not hold) / its prefill speed  +  500 tokens / its decode speed
+
+both slowed by 50 % for each request already running on each of its engines, and one answer longer when all its
+slots are busy.  The lowest time wins.  The router remembers what it sent where (chained hashes of the messages),
+it does not read the cache of the servers.  The speeds come from the servers' own /metrics, or from the config.
+
+Python 3.6 or newer, standard library only.  Config and keys: out/share/share.json (never in git, never synced).
+"""
+import argparse
+import collections
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+from http.client import HTTPConnection
+from urllib.parse import urlsplit
+
+from .core import ROOT, Stop, out_dir, read_json, say, write_json
+
+BYTES_PER_TOKEN = 4.0          # a rough count of the tokens of a request: its JSON's bytes / 4
+OUT_TOKENS = 500               # the answer length the router plans with
+PREFILL = 800.0                # tokens/s to plan with until a server's /metrics says better
+DECODE = 50.0
+SLOWER = 0.5                   # each request already running on an engine makes another one this much slower
+POLL_S = 2.0                   # how often each server is asked how it is
+METRICS_EVERY = 5              # every 5th time also its /metrics (engines, speeds)
+INDEX_MAX = 200000             # message hashes kept
+HEAD_MAX = 65536
+BODY_MAX = 64 << 20
+TRIES = 3
+GEN = ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions", "/completion")
+ROUTED = GEN + ("/v1/messages/count_tokens",)
+HOP = {"host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade",
+       "content-length", "expect", "authorization", "x-api-key", "proxy-authorization"}
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}\Z")
+
+
+def share_dir(*parts):
+    return out_dir("share", *parts)
+
+
+def conf_path():
+    return share_dir("share.json")
+
+
+# ---------------------------------------------------------------- the config
+
+def read_conf(need=True):
+    c = read_json(conf_path())
+    if c is None and need:
+        raise Stop("there is no share config yet: ./kit share init")
+    return c
+
+
+def write_conf(c):
+    os.makedirs(share_dir(), exist_ok=True)
+    tmp = conf_path() + ".part"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)          # it holds keys
+    with os.fdopen(fd, "w") as f:
+        json.dump(c, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, conf_path())
+
+
+def server_url(url):
+    """http://host:port, from what a person writes: host:port, http://host:port/ or http://host:port/v1."""
+    url = str(url).strip()
+    if "://" not in url:
+        url = "http://" + url
+    u = urlsplit(url)
+    if u.scheme != "http":
+        raise Stop("the router talks plain http to the servers (they are on your network): not %r" % url)
+    if not u.hostname:
+        raise Stop("no host in %r; for example http://10.0.0.2:8087" % url)
+    path = u.path.rstrip("/")
+    if path not in ("", "/v1"):
+        raise Stop("give the server's address without a path, for example http://%s:%d" % (u.hostname, u.port or 80))
+    host = "[%s]" % u.hostname if ":" in u.hostname else u.hostname
+    return "http://%s:%d" % (host, u.port or 80)
+
+
+def mask(key):
+    return (key[:4] + "…" + key[-2:]) if key and len(key) > 8 else ("…" if key else "")
+
+
+# ---------------------------------------------------------------- what went where
+
+def canon(x):
+    """A message as the router compares it: without cache_control marks (a client moves them between turns) and with
+    long base64 data (pictures) as a hash."""
+    if isinstance(x, dict):
+        return dict((k, canon(v)) for k, v in x.items() if k != "cache_control")
+    if isinstance(x, list):
+        return [canon(v) for v in x]
+    if isinstance(x, str) and len(x) > 32768 and " " not in x[:4096]:
+        return "blob:" + hashlib.sha1(x.encode("utf-8", "replace")).hexdigest()
+    return x
+
+
+def chain_of(path, req):
+    """[(hash, bytes up to here)] of a request's parts in order: the tools and system prompt, then each message.  A
+    conversation's next turn starts with the same hashes."""
+    if not isinstance(req, dict):
+        return []
+    if path == "/v1/chat/completions":
+        head, items = {"tools": req.get("tools"), "functions": req.get("functions")}, req.get("messages")
+    elif path in ("/v1/messages", "/v1/messages/count_tokens"):
+        head, items = {"system": req.get("system"), "tools": req.get("tools")}, req.get("messages")
+    elif path == "/v1/responses":
+        inp = req.get("input")
+        head, items = {"instructions": req.get("instructions"), "tools": req.get("tools")}, inp if isinstance(inp, list) else [inp]
+    elif path in ("/v1/completions", "/completion"):
+        p = req.get("prompt")
+        text = p if isinstance(p, str) else json.dumps(p)
+        head, items = None, [text[i:i + 4096] for i in range(0, len(text), 4096)]
+    else:
+        return []
+    if not isinstance(items, list):
+        items = [items]
+    out, h, total = [], b"", 0
+    for part in ([head] if head is not None else []) + items:
+        text = json.dumps(canon(part), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "replace")
+        h = hashlib.sha1(h + text).digest()
+        total += len(text)
+        out.append((h, total))
+    return out
+
+
+class Index(object):
+    """Which server was sent which conversations: each hash with the servers that read it (a bit mask)."""
+
+    def __init__(self, cap=INDEX_MAX):
+        self.cap, self.blocks, self.lock = cap, collections.OrderedDict(), threading.Lock()
+
+    def matched(self, chain):
+        """bit -> bytes of the request's start that the server read already"""
+        got = {}
+        with self.lock:
+            for h, upto in chain:
+                m = self.blocks.get(h)
+                if not m:
+                    break
+                self.blocks.move_to_end(h)
+                while m:
+                    low = m & -m
+                    got[low.bit_length() - 1] = upto
+                    m ^= low
+        return got
+
+    def note(self, bit, chain):
+        with self.lock:
+            for h, _ in chain:
+                self.blocks[h] = self.blocks.pop(h, 0) | (1 << bit)
+            while len(self.blocks) > self.cap:
+                self.blocks.popitem(last=False)
+
+    def forget(self, bit):
+        with self.lock:
+            for h in [h for h, m in self.blocks.items() if m >> bit & 1]:
+                m = self.blocks[h] & ~(1 << bit)
+                if m:
+                    self.blocks[h] = m
+                else:
+                    del self.blocks[h]
+
+    def size(self):
+        return len(self.blocks)
+
+
+# ---------------------------------------------------------------- the servers
+
+class Server(object):
+    BITS = [0]
+
+    def __init__(self, spec):
+        self.name, self.url, self.key = spec["name"], server_url(spec["url"]), spec.get("key") or ""
+        u = urlsplit(self.url)
+        self.host, self.port = u.hostname, u.port or 80
+        self.pin_prefill, self.pin_decode = spec.get("prefill"), spec.get("decode")
+        self.bit = Server.BITS[0]
+        Server.BITS[0] += 1
+        self.alive, self.why, self.since = False, "not asked yet", time.time()
+        self.ctx, self.cap, self.model, self.created, self.pictures = 0, 0, "", None, False
+        self.slots, self.busy, self.engines = 0, None, 1
+        self.inflight, self.routed, self.failed = 0, 0, 0
+        self.prefill, self.decode, self.seen, self.polls = None, None, 0, 0
+        self.gone = False
+
+    def same(self, spec):
+        return spec["name"] == self.name and server_url(spec["url"]) == self.url and (spec.get("key") or "") == self.key
+
+    def speeds(self):
+        return (float(self.pin_prefill or self.prefill or PREFILL), float(self.pin_decode or self.decode or DECODE))
+
+    def running(self):
+        return max(self.inflight, self.busy or 0)
+
+    def ask(self, path, timeout=3.0):
+        """(status, JSON or None) of a GET."""
+        c = HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            c.request("GET", path, headers={"Authorization": "Bearer " + self.key} if self.key else {})
+            r = c.getresponse()
+            body = r.read(8 << 20)
+            try:
+                return r.status, json.loads(body.decode("utf-8", "replace"))
+            except ValueError:
+                return r.status, None
+        finally:
+            c.close()
+
+    def view(self):
+        p, d = self.speeds()
+        return {"name": self.name, "url": self.url, "alive": self.alive, "why": self.why, "since": int(self.since),
+                "model": self.model, "context": self.ctx, "slots": self.slots, "busy": self.busy, "engines": self.engines,
+                "running": self.inflight, "routed": self.routed, "failed": self.failed, "pictures": self.pictures, "cap": self.cap,
+                "prefill": int(round(p)), "decode": round(d, 1), "measured": bool(self.prefill or self.decode),
+                "pinned": bool(self.pin_prefill or self.pin_decode), "key": bool(self.key)}
+
+
+class Share(object):
+    def __init__(self, conf):
+        self.lock = threading.Lock()
+        self.index = Index()
+        self.servers = []
+        self.recent = collections.deque(maxlen=60)
+        self.totals = {"requests": 0, "retried": 0, "refused": 0}
+        self.started = time.time()
+        self.stopping = threading.Event()
+        self.conf_mtime = 0
+        self.load(conf)
+
+    def load(self, conf):
+        """Take a config (again): servers that stay keep what they learned, new ones are asked at once."""
+        specs = conf.get("servers") or []
+        with self.lock:
+            keep = []
+            for spec in specs:
+                old = next((s for s in self.servers if s.same(spec)), None)
+                if old is None:
+                    old = Server(spec)
+                    self.watch(old)
+                old.pin_prefill, old.pin_decode = spec.get("prefill"), spec.get("decode")
+                keep.append(old)
+            for s in self.servers:
+                if s not in keep:
+                    s.gone = True
+                    self.index.forget(s.bit)
+            self.servers = keep
+            self.model = conf.get("model") or "hdx-fast"
+            self.keys = dict(conf.get("keys") or {})
+            self.kit_key = str(conf.get("kit_key") or "")
+            self.context = conf.get("context")
+
+    # ---- asking the servers how they are
+    def watch(self, s):
+        t = threading.Thread(target=self.poll_loop, args=(s,), name="poll-" + s.name)
+        t.daemon = True
+        t.start()
+
+    def poll_loop(self, s):
+        while not self.stopping.is_set() and not s.gone:
+            try:
+                self.poll(s)
+            except Exception as e:      # noqa: BLE001  (a server that answers nonsense is a server that is down)
+                self.down(s, "answers in a way the router does not read (%s)" % e.__class__.__name__)
+            self.stopping.wait(POLL_S)
+
+    def down(self, s, why):
+        if s.alive or s.why != why:
+            s.since = time.time()
+            if s.alive:
+                log("server %s is down: %s" % (s.name, why))
+        s.alive, s.why = False, why
+
+    def poll(self, s):
+        try:
+            st, d = s.ask("/v1/models")
+        except (OSError, ValueError) as e:
+            return self.down(s, "does not answer (%s)" % (getattr(e, "strerror", None) or e.__class__.__name__))
+        if st in (401, 403):
+            return self.down(s, "wants another key (it answers %d): ./kit share server add %s <url> --key-file ..." % (st, s.name))
+        data = (d or {}).get("data") if isinstance(d, dict) else None
+        if st != 200 or not isinstance(data, list) or not data:
+            return self.down(s, "has no model loaded (it answers %d)" % st if st == 200 else "answers %d" % st)
+        m = data[0] if isinstance(data[0], dict) else {}
+        ctx = next((m.get(k) for k in ("context_length", "max_model_len", "max_context_length") if isinstance(m.get(k), int)), 0)
+        created = m.get("created")
+        if (s.created is not None and created != s.created) or (not s.alive and created is None and s.polls):
+            self.index.forget(s.bit)            # it started again: its cache is empty
+            log("server %s started again: the conversations it held are read again on their next turn" % s.name)
+        if not s.alive:
+            s.since = time.time()
+            log("server %s is up: %s, context %s" % (s.name, m.get("id"), ctx))
+        s.alive, s.why, s.created, s.model, s.ctx = True, "", created, str(m.get("id") or ""), int(ctx or 0)
+        lim = m.get("limit") if isinstance(m.get("limit"), dict) else {}
+        s.cap = int(lim.get("output") or 0) if isinstance(lim.get("output"), int) else 0
+        mods = (m.get("architecture") or {}).get("input_modalities") if isinstance(m.get("architecture"), dict) else None
+        s.pictures = isinstance(mods, list) and "image" in mods
+        try:
+            st, d = s.ask("/slots")
+            if st == 200 and isinstance(d, list):
+                s.slots, s.busy = len(d), sum(1 for x in d if isinstance(x, dict) and x.get("is_processing"))
+        except (OSError, ValueError):
+            pass
+        if s.polls % METRICS_EVERY == 0:
+            self.learn(s)
+        s.polls += 1
+
+    def learn(self, s):
+        """Engines and speeds from the server's own /metrics (Strata's server)."""
+        try:
+            st, d = s.ask("/metrics", timeout=5.0)
+        except (OSError, ValueError):
+            return
+        if st != 200 or not isinstance(d, dict):
+            return
+        reps = (d.get("live") or {}).get("replicas") if isinstance(d.get("live"), dict) else None
+        s.engines = len(reps) if isinstance(reps, list) and reps else 1
+        newest = s.seen
+        for r in reversed(d.get("requests") or []):
+            if not isinstance(r, dict) or not isinstance(r.get("time"), (int, float)) or r["time"] <= s.seen:
+                continue
+            newest = max(newest, r["time"])
+            read, ms = r.get("prompt_read"), r.get("prompt_ms")
+            if read is None and isinstance(r.get("prompt_tokens"), int):
+                read = max(0, r["prompt_tokens"] - int(r.get("reused") or 0))
+            if isinstance(read, (int, float)) and read >= 512 and isinstance(ms, (int, float)) and ms > 0:
+                s.prefill = ewma(s.prefill, 1000.0 * read / ms)
+            dec = r.get("decode_tok_s")
+            if isinstance(dec, (int, float)) and dec > 0 and (r.get("output_tokens") or 0) >= 32:
+                s.decode = ewma(s.decode, float(dec))
+        s.seen = newest
+
+    # ---- choosing
+    def cost(self, s, tokens, held):
+        p, d = s.speeds()
+        slow = 1.0 + SLOWER * s.running() / float(max(1, s.engines))
+        t = (max(0.0, tokens - held) / p + OUT_TOKENS / d) * slow
+        if s.slots and s.running() >= s.slots:
+            t += OUT_TOKENS / d
+        return t
+
+    def choose(self, chain, tokens, skip, bigger=0):
+        """The server for a request (its running count raised), and the tokens of it that server read already."""
+        got = self.index.matched(chain)
+        with self.lock:
+            pool = [s for s in self.servers if s.name not in skip and s.ctx >= bigger]
+            live = [s for s in pool if s.alive] or [s for s in pool if s.why == "not asked yet"]
+            if not live:
+                return None, 0
+            fits = [s for s in live if not s.ctx or s.ctx >= tokens]
+            live = fits or sorted(live, key=lambda s: -s.ctx)[:1]
+            held = dict((s.bit, got.get(s.bit, 0) / BYTES_PER_TOKEN) for s in live)
+            s = min(live, key=lambda s: (self.cost(s, tokens, held[s.bit]), s.running(), -s.speeds()[1], s.routed))
+            s.inflight += 1
+            s.routed += 1
+            return s, held[s.bit]
+
+    def done(self, s, ok):
+        with self.lock:
+            s.inflight -= 1
+            if not ok:
+                s.failed += 1
+
+    def who(self, low):
+        """The teammate a request comes from (the name of its key), "" with no keys set, None for a wrong key.  The kit's
+        own key (./kit share check, the page) counts as "kit"."""
+        auth = low.get("authorization", "")
+        given = (auth[7:].strip() if auth.lower().startswith("bearer ") else low.get("x-api-key", "").strip()).encode()
+        hit = None
+        for name, k in sorted(self.keys.items()) + ([("kit", self.kit_key)] if self.kit_key else []):
+            if given and hmac.compare_digest(given, str(k).encode()):
+                hit = name
+        if hit is None and not self.keys:
+            return ""
+        return hit
+
+    def context_now(self):
+        if self.context:
+            return int(self.context)
+        ctx = [s.ctx for s in self.servers if s.ctx]          # also of a server that is down now: it comes back
+        return min(ctx) if ctx else 0
+
+    def models(self):
+        ctx = self.context_now()
+        live = [s for s in self.servers if s.alive]
+        caps = [s.cap for s in live if s.cap]
+        m = {"id": self.model, "object": "model", "created": int(self.started), "owned_by": "strata-a16-kit",
+             "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
+             "limit": {"context": ctx, "output": min(caps) if caps else 0},
+             "architecture": {"input_modalities": ["text", "image"] if live and all(s.pictures for s in live) else ["text"],
+                              "output_modalities": ["text"]}}
+        return {"object": "list", "data": [m] if live else []}
+
+    def status(self):
+        with self.lock:
+            servers = [s.view() for s in self.servers]
+        return {"pid": os.getpid(), "started": int(self.started), "model": self.model, "context": self.context_now(),
+                "servers": servers, "teammates": sorted(self.keys), "open": not self.keys, "remembered": self.index.size(),
+                "totals": dict(self.totals), "recent": list(self.recent)[::-1], "time": int(time.time())}
+
+    def keep_up(self, port, host):
+        """Every 2 s: write the status for ./kit share status and the page, and take a changed config."""
+        while not self.stopping.wait(POLL_S):
+            try:
+                m = os.path.getmtime(conf_path())
+                if m != self.conf_mtime:
+                    self.conf_mtime = m
+                    c = read_conf(need=False)
+                    if c:
+                        self.load(c)
+            except OSError:
+                pass
+            st = self.status()
+            st.update({"port": port, "host": host})
+            try:
+                write_json(share_dir("status.json"), st)
+            except OSError:
+                pass
+
+
+def ewma(old, new):
+    return new if old is None else 0.7 * old + 0.3 * new
+
+
+LOG_LOCK = threading.Lock()
+
+
+def log(text):
+    with LOG_LOCK:
+        sys.stdout.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+        sys.stdout.flush()
+
+
+# ---------------------------------------------------------------- the router's HTTP side
+
+class Refuse(Exception):
+    def __init__(self, code, text):
+        Exception.__init__(self, text)
+        self.code = code
+
+
+def read_request(sock):
+    """(method, path, headers [(name, value)], lower-case dict, body) or None when the client sent nothing."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        if len(buf) > HEAD_MAX:
+            raise Refuse(431, "the request's head is too large")
+        chunk = sock.recv(65536)
+        if not chunk:
+            if buf:
+                raise Refuse(400, "the request ended early")
+            return None
+        buf += chunk
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    lines = head.decode("latin-1").split("\r\n")
+    first = lines[0].split(" ")
+    if len(first) != 3 or not first[2].startswith("HTTP/1."):
+        raise Refuse(400, "not an HTTP/1 request")
+    headers = []
+    for ln in lines[1:]:
+        k, sep, v = ln.partition(":")
+        if not sep:
+            raise Refuse(400, "a broken header line")
+        headers.append((k.strip(), v.strip()))
+    low = dict((k.lower(), v) for k, v in headers)
+    if "100-continue" in low.get("expect", "").lower():
+        sock.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+    body = bytearray(rest)
+    if "chunked" in low.get("transfer-encoding", "").lower():
+        body = read_chunked(sock, body)
+    else:
+        try:
+            n = int(low.get("content-length") or 0)
+        except ValueError:
+            raise Refuse(400, "a broken Content-Length")
+        if n > BODY_MAX:
+            raise Refuse(413, "the request is larger than %d MB" % (BODY_MAX >> 20))
+        while len(body) < n:
+            chunk = sock.recv(min(1 << 20, n - len(body)))
+            if not chunk:
+                raise Refuse(400, "the request ended early")
+            body += chunk
+        del body[n:]
+    return first[0], first[1], headers, low, bytes(body)
+
+
+def read_chunked(sock, buf):
+    out = bytearray()
+
+    def need(n):
+        while len(buf) < n:
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise Refuse(400, "the request ended early")
+            buf.extend(chunk)
+    while True:
+        while b"\r\n" not in buf:
+            need(len(buf) + 1)
+        line, _, more = bytes(buf).partition(b"\r\n")
+        del buf[:len(line) + 2]
+        try:
+            n = int(line.split(b";")[0].strip(), 16)
+        except ValueError:
+            raise Refuse(400, "a broken chunk")
+        if n == 0:
+            return out
+        need(n + 2)
+        out += buf[:n]
+        del buf[:n + 2]
+        if len(out) > BODY_MAX:
+            raise Refuse(413, "the request is larger than %d MB" % (BODY_MAX >> 20))
+
+
+def answer(sock, code, obj):
+    body = json.dumps(obj).encode()
+    reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 405: "Method Not Allowed",
+              413: "Payload Too Large", 431: "Request Header Fields Too Large", 503: "Service Unavailable"}.get(code, "Error")
+    sock.sendall(("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                  % (code, reason, len(body))).encode() + body)
+
+
+def error(code, text, kind="invalid_request_error"):
+    return code, {"error": {"message": text, "type": kind}}
+
+
+USAGE = [(k, re.compile(('"%s":\\s*(\\d+)' % k).encode())) for k in
+         ("completion_tokens", "output_tokens", "prompt_tokens", "input_tokens", "cached_tokens", "cache_read_input_tokens")]
+
+
+def usage_of(tail):
+    got = {}
+    for k, rx in USAGE:
+        found = rx.findall(tail)
+        if found:
+            got[k] = int(found[-1])
+    return {"out": got.get("completion_tokens", got.get("output_tokens")),
+            "prompt": got.get("prompt_tokens", got.get("input_tokens")),
+            "cached": got.get("cached_tokens", got.get("cache_read_input_tokens"))}
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        sock = self.request
+        sock.settimeout(120)
+        share = self.server.share
+        try:
+            got = read_request(sock)
+        except Refuse as e:
+            return answer(sock, *error(e.code, str(e)))
+        except (OSError, ValueError):
+            return
+        if got is None:
+            return
+        method, target, headers, low, body = got
+        path = target.split("?")[0].rstrip("/") or "/"
+        try:
+            if method == "GET" and path in ("/health", "/api/health"):
+                live = sum(1 for s in share.servers if s.alive)
+                return answer(sock, 200, {"status": "ok" if live else "no server answers", "model": share.model,
+                                          "servers_up": live, "servers": len(share.servers), "service": "strata-a16-kit share"})
+            who = share.who(low)
+            if who is None:
+                with share.lock:
+                    share.totals["refused"] += 1
+                return answer(sock, 401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
+            if method == "GET" and path in ("/v1/models", "/models"):
+                return answer(sock, 200, share.models())
+            if method == "GET" and path.startswith(("/v1/models/", "/models/")):
+                m = [x for x in share.models()["data"] if x["id"] == path.rsplit("/", 1)[1]]
+                return answer(sock, 200, m[0]) if m else answer(sock, *error(404, "the model '%s' is not served here; "
+                                                                             "this router serves '%s'" % (path.rsplit("/", 1)[1], share.model)))
+            if method == "GET" and path == "/share/status" and who == "kit":      # the kit's own key only
+                return answer(sock, 200, share.status())
+            if method != "POST" or not (path.startswith("/v1/") or path == "/completion"):
+                return answer(sock, *error(404, "the router has no %s %s" % (method, path)))
+            self.forward(share, who or "anyone", path, target, headers, body)
+        except (OSError, ValueError):
+            pass
+
+    def forward(self, share, who, path, target, headers, body):
+        sock = self.request
+        req = None
+        if path in ROUTED:
+            try:
+                req = json.loads(body.decode("utf-8"))
+            except ValueError:
+                req = None
+        chain = chain_of(path, req) if req is not None else []
+        tokens = (chain[-1][1] if chain else len(body)) / BYTES_PER_TOKEN
+        gen = path in GEN
+        t0 = time.time()
+        row = {"time": int(t0), "who": who, "path": path, "tokens": int(tokens), "server": "", "status": 0, "tried": []}
+        skip, bigger = [], 0
+        for _ in range(TRIES):
+            s, held = share.choose(chain if path in ROUTED else [], tokens, skip, bigger)
+            if s is None:
+                break
+            row.update({"server": s.name, "held": int(held)})
+            row["tried"].append(s.name)
+            ok = False
+            try:
+                how = self.relay(share, s, target, headers, body, chain if gen else None, row)
+                ok = how in ("done", "client left")
+            finally:
+                share.done(s, ok)
+            if how == "retry":
+                skip.append(s.name)
+                continue
+            if how == "bigger":
+                skip.append(s.name)
+                bigger = s.ctx + 1
+                continue
+            break
+        else:
+            how = "no server took it"
+        refusal = row.pop("refusal", None)
+        if not row["status"] and refusal and how != "client left":
+            out_head = [ln for ln in refusal[0].split(b"\r\n") if not ln.lower().startswith((b"connection:", b"keep-alive:"))]
+            row["status"], how = 400, "too long for every server"
+            try:
+                sock.sendall(b"\r\n".join(out_head) + b"\r\nConnection: close\r\n\r\n" + refusal[1])
+            except OSError:
+                pass
+        if not row["status"]:
+            code, obj = error(503, "no server of %s took the request right now (%s)" % (
+                share.model, ", ".join("%s: %s" % (s.name, s.why or "busy") for s in share.servers) or "no servers in the config"),
+                "server_error")
+            row["status"], how = 503, "no server took it"
+            try:
+                answer(sock, code, obj)
+            except OSError:
+                pass
+        row.update({"end": how, "took": round(time.time() - t0, 2)})
+        with share.lock:
+            share.totals["requests"] += 1
+            share.totals["retried"] += 1 if len(row["tried"]) > 1 else 0
+            share.recent.append(row)
+        log("%s %s -> %s %s %s, %d tokens (about %d read already), %.1f s%s%s" % (
+            who, path, row.get("server") or "-", row["status"], how, row["tokens"], row.get("held", 0), row["took"],
+            ", %s out" % row["out"] if row.get("out") is not None else "",
+            ", %s cached" % row["cached"] if row.get("cached") is not None else ""))
+
+    def relay(self, share, s, target, headers, body, chain, row):
+        """Send the request to one server and its answer back.  "retry": it did not take it, try another one
+        (nothing reached the client yet); "bigger": too long for its context; "done"; "client left"; "broken"."""
+        client, sent = self.request, [False]
+        try:
+            up = socket.create_connection((s.host, s.port), timeout=5)
+        except OSError as e:
+            share.down(s, "does not answer (%s)" % (e.strerror or e.__class__.__name__))
+            return "retry"
+        try:
+            up.settimeout(None)
+            lines = ["POST %s HTTP/1.1" % target, "Host: %s:%d" % (s.host, s.port)]
+            lines += ["%s: %s" % (k, v) for k, v in headers if k.lower() not in HOP]
+            if s.key:
+                lines.append("Authorization: Bearer %s" % s.key)
+            lines += ["Content-Length: %d" % len(body), "Connection: close", "", ""]
+            up.sendall("\r\n".join(lines).encode("latin-1") + body)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                r, _, _ = select.select([up, client], [], [], 600)
+                if client in r and client_gone(client):
+                    return "client left"
+                if up in r:
+                    chunk = up.recv(65536)
+                    if not chunk:
+                        share.down(s, "closed the connection without an answer")
+                        return "retry"
+                    buf += chunk
+                if len(buf) > HEAD_MAX:
+                    return "broken"
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            status_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+            try:
+                status = int(status_line.split(" ")[1])
+            except (IndexError, ValueError):
+                return "broken"
+            if status in (502, 503, 504):
+                return "retry"
+            if status == 400 and chain is not None:
+                rest = read_small(up, head, rest)
+                if b"exceeds the context" in rest and any(x.alive and x.ctx > s.ctx for x in share.servers):
+                    row["refusal"] = (head, rest)              # what the app gets if no larger server takes it
+                    return "bigger"
+            if 200 <= status < 300 and chain:
+                share.index.note(s.bit, chain)
+            row["status"] = status
+            out_head = [ln for ln in head.split(b"\r\n") if not ln.lower().startswith((b"connection:", b"keep-alive:"))]
+            sent[0] = True
+            client.sendall(b"\r\n".join(out_head) + b"\r\nConnection: close\r\n\r\n" + rest)
+            tail, got = bytearray(rest[-16384:]), len(rest)          # the end of the answer: its usage figures
+            m = re.search(br"(?im)^content-length:\s*(\d+)", head)
+            length = int(m.group(1)) if m else None
+            chunked = re.search(br"(?im)^transfer-encoding:.*chunked", head) is not None
+
+            def complete():               # the whole answer has passed (the app may close at once, and that is fine)
+                return (length is not None and got >= length) or (chunked and (tail.endswith(b"\r\n0\r\n\r\n") or tail == b"0\r\n\r\n"))
+            while not complete():
+                r, _, _ = select.select([up, client], [], [], 600)
+                if up in r:
+                    chunk = up.recv(65536)
+                    if not chunk:
+                        break
+                    try:
+                        client.sendall(chunk)
+                    except OSError:
+                        return "client left"
+                    got += len(chunk)
+                    tail += chunk
+                    if len(tail) > 131072:
+                        del tail[:-16384]
+                    continue
+                if client in r and client_gone(client):
+                    return "client left"
+            row.update(usage_of(bytes(tail[-16384:])))
+            return "done"
+        except OSError:
+            return "broken" if sent[0] else "retry"
+        finally:
+            try:
+                up.close()
+            except OSError:
+                pass
+
+
+def client_gone(sock):
+    """True when the client closed its side (it left).  Anything else it sends now is read and dropped."""
+    try:
+        return not sock.recv(4096)
+    except OSError:
+        return True
+
+
+def read_small(up, head, rest):
+    """The rest of a short error answer (it has a Content-Length)."""
+    m = re.search(br"(?im)^content-length:\s*(\d+)", head)
+    n = int(m.group(1)) if m else 0
+    if not m or n > 65536:
+        return rest
+    up.settimeout(10)
+    while len(rest) < n:
+        chunk = up.recv(65536)
+        if not chunk:
+            break
+        rest += chunk
+    up.settimeout(None)
+    return rest
+
+
+class Router(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128
+
+
+# ---------------------------------------------------------------- ./kit share
+
+def alive(pid):
+    try:
+        with open("/proc/%d/cmdline" % int(pid), "rb") as f:
+            words = f.read().split(b"\0")
+    except (OSError, ValueError, TypeError):
+        return False
+    return b"share" in words and any(w.endswith(b"kit") for w in words)
+
+
+def running():
+    info = read_json(share_dir("server.json"))
+    return info if info and alive(info.get("pid")) else None
+
+
+def live_status(info, conf):
+    """The running router's status, asked with the kit's own key; None when it does not answer."""
+    try:
+        c = HTTPConnection("127.0.0.1", int(info["port"]), timeout=3)
+        c.request("GET", "/share/status", headers={"Authorization": "Bearer " + str(conf.get("kit_key") or "")})
+        r = c.getresponse()
+        d = json.loads(r.read().decode("utf-8", "replace")) if r.status == 200 else None
+        c.close()
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def status_now(conf=None):
+    """(the router's process info or None, its status or None): asked live, else the file it writes every 2 s."""
+    info = running()
+    if not info:
+        return None, None
+    st = live_status(info, conf) if conf and info.get("host") in ("0.0.0.0", "127.0.0.1", "::", "localhost") else None
+    if st is None:
+        st = read_json(share_dir("status.json"))
+        st = st if st and st.get("pid") == info["pid"] else None
+    return info, st
+
+
+def address_of(info, conf, host=None):
+    h = host or (info or {}).get("host") or conf.get("host") or "0.0.0.0"
+    shown = socket.gethostname() if h in ("0.0.0.0", "::") else h
+    return "http://%s:%d/v1" % ("[%s]" % shown if ":" in shown else shown, int((info or {}).get("port") or conf.get("port") or 8100))
+
+
+def run_router(conf):
+    host, port = conf.get("host") or "0.0.0.0", int(conf.get("port") or 8100)
+    share = Share(conf)
+    try:
+        srv = Router((host, port), Handler)
+    except OSError as e:
+        raise Stop("could not listen on %s:%d (%s). Another port: ./kit share init --port N --force, or edit %s"
+                   % (host, port, e, conf_path()))
+    srv.share = share
+    share.conf_mtime = os.path.getmtime(conf_path()) if os.path.exists(conf_path()) else 0
+    os.makedirs(share_dir(), exist_ok=True)
+    write_json(share_dir("server.json"), {"pid": os.getpid(), "host": host, "port": port, "started": int(time.time())})
+    t = threading.Thread(target=share.keep_up, args=(port, host))
+    t.daemon = True
+    t.start()
+    log("router for %s on %s:%d, %d server(s): %s; %s" % (
+        share.model, host, port, len(share.servers), ", ".join("%s %s" % (s.name, s.url) for s in share.servers),
+        "keys of %s" % ", ".join(sorted(share.keys)) if share.keys else "no key needed (anyone on the network may use it)"))
+
+    def off(*_a):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, off)
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        share.stopping.set()
+        srv.server_close()
+        if (read_json(share_dir("server.json")) or {}).get("pid") == os.getpid():
+            os.remove(share_dir("server.json"))
+        log("the router is stopped")
+    return 0
+
+
+def show(conf, info, st):
+    say("%s, the name your team uses:  %s" % ("router" if info else "router (not running)", conf.get("model")))
+    if info:
+        say("  address:  %s   (process %d)" % (address_of(info, conf), info["pid"]))
+    else:
+        say("  start it:  ./kit share start --background   (it will answer on port %s)" % conf.get("port"))
+    keys = conf.get("keys") or {}
+    say("  teammates: %s" % (", ".join(sorted(keys)) if keys else "none: no key needed, anyone on the network may use it "
+                                                                   "(./kit share key add <name> makes a key)"))
+    rows = dict((s["name"], s) for s in (st or {}).get("servers") or [])
+    say("  servers:")
+    if not conf.get("servers"):
+        say("    none yet:  ./kit share server add server1 http://127.0.0.1:8087")
+    for spec in conf.get("servers") or []:
+        s = rows.get(spec["name"])
+        if not s:
+            say("    %-10s %s%s" % (spec["name"], spec["url"], "  (with a key)" if spec.get("key") else ""))
+            continue
+        if s["alive"]:
+            busy = "%s of %d slot(s) busy" % (s["busy"] if s["busy"] is not None else "?", s["slots"]) if s["slots"] else "slots unknown"
+            say("    %-10s %s  up: %s, context %s, %s, %d engine(s), plans with %d tok/s reading, %s tok/s answering%s; "
+                "sent %d" % (s["name"], s["url"], s["model"], s["context"], busy, s["engines"], s["prefill"], s["decode"],
+                             " (pinned)" if s["pinned"] else " (measured)" if s["measured"] else " (until it has measured)",
+                             s["routed"]))
+        else:
+            say("    %-10s %s  DOWN: %s" % (s["name"], s["url"], s["why"]))
+    if st:
+        t = st["totals"]
+        say("  context the team gets: %s tokens (the smallest server's)" % st["context"] if st["context"] else
+            "  context: no server answers yet")
+        say("  requests: %d, %d sent on to a second server, %d with a wrong key; %d message hashes remembered"
+            % (t["requests"], t["retried"], t["refused"], st["remembered"]))
+        for r in st["recent"][:8]:
+            say("    %s %-8s %-22s -> %-8s %s %6d tokens%s, %5.1f s%s" % (
+                time.strftime("%H:%M:%S", time.localtime(r["time"])), r["who"][:8], r["path"], r["server"] or "-", r["status"],
+                r["tokens"], " (%d%% cached)" % (100 * r["cached"] // r["prompt"]) if r.get("cached") is not None and r.get("prompt") else "",
+                r["took"], ", %s out" % r["out"] if r.get("out") is not None else ""))
+
+
+def pi_config(conf, st, name, address):
+    keys = conf.get("keys") or {}
+    if keys and name not in keys:
+        raise Stop("no teammate %r. Teammates: %s (./kit share key add %s)" % (name, ", ".join(sorted(keys)), name))
+    ctx = (st or {}).get("context") or int(conf.get("context") or 131072)
+    pics = bool(st and st.get("servers") and all(s.get("pictures") for s in st["servers"] if s.get("alive")))
+    caps = [s.get("cap") for s in (st or {}).get("servers") or [] if s.get("cap")]
+    return {"providers": {"hdx": {
+        "baseUrl": address, "api": "openai-completions", "apiKey": keys.get(name, "none"),
+        "compat": {"supportsDeveloperRole": False, "supportsStore": False, "maxTokensField": "max_tokens",
+                   "supportsUsageInStreaming": True},
+        "models": [{"id": conf.get("model"), "name": conf.get("model"), "reasoning": True,
+                    "input": ["text", "image"] if pics else ["text"], "contextWindow": ctx,
+                    "maxTokens": min([32768] + caps), "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}}
+
+
+def check(conf, info, who):
+    import urllib.request
+    keys = conf.get("keys") or {}
+    if keys and who and who not in keys:
+        raise Stop("no teammate %r" % who)
+    key = keys.get(who) if who else conf.get("kit_key") or ""
+    url = "http://127.0.0.1:%d/v1/chat/completions" % int(info["port"])
+    body = json.dumps({"model": conf.get("model"), "stream": False, "max_tokens": 64, "temperature": 0.7,
+                       "messages": [{"role": "user", "content": "Say hello to the team in one short sentence."}]}).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    if key:
+        req.add_header("Authorization", "Bearer " + key)
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as e:     # noqa: BLE001
+        raise Stop("the router did not answer well: %s" % e)
+    took = time.time() - t0
+    text = ""
+    try:
+        text = d["choices"][0]["message"].get("content") or ""
+    except (KeyError, IndexError, TypeError, AttributeError):
+        pass
+    st = live_status(info, conf) or {}
+    last = next((r for r in st.get("recent") or [] if r.get("path") == "/v1/chat/completions" and r.get("who") == (who or "kit")), {})
+    say("the router answered in %.1f s%s: %s" % (took, " (server %s)" % last["server"] if last.get("server") else "",
+                                                 text.strip()[:200] or json.dumps(d)[:200]))
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="kit share", description="one model name for the team, in front of several servers")
+    sub = ap.add_subparsers(dest="what")
+    i = sub.add_parser("init", help="write the router's config")
+    i.add_argument("--model", default="hdx-fast", help="the one name the team uses (default hdx-fast)")
+    i.add_argument("--port", type=int, default=8100)
+    i.add_argument("--host", default="0.0.0.0", help="default 0.0.0.0: the whole network")
+    i.add_argument("--context", type=int, help="the context to tell the apps (default: the smallest server's)")
+    i.add_argument("--force", action="store_true", help="write it again; servers and keys stay")
+    sv = sub.add_parser("server", help="the servers behind the name")
+    svs = sv.add_subparsers(dest="how")
+    a = svs.add_parser("add")
+    a.add_argument("name")
+    a.add_argument("url", nargs="?", help="for example http://10.0.0.2:8087")
+    a.add_argument("--instance", help="an instance of the kit on this machine instead of a URL: its port and key")
+    a.add_argument("--key-file", help="a file with the key that server wants (none: it wants none)")
+    a.add_argument("--prefill", type=float, help="tokens/s it reads at, to plan with before it has measured")
+    a.add_argument("--decode", type=float, help="tokens/s it answers at, to plan with before it has measured")
+    r = svs.add_parser("remove")
+    r.add_argument("name")
+    k = sub.add_parser("key", help="the teammates' keys")
+    ks = k.add_subparsers(dest="how")
+    ka = ks.add_parser("add")
+    ka.add_argument("name")
+    kr = ks.add_parser("remove")
+    kr.add_argument("name")
+    ks.add_parser("list")
+    s = sub.add_parser("start", help="start the router")
+    s.add_argument("--background", action="store_true")
+    sub.add_parser("stop")
+    st = sub.add_parser("status")
+    st.add_argument("--json", action="store_true")
+    c = sub.add_parser("check", help="send one short request through the router")
+    c.add_argument("--as", dest="who", help="with this teammate's key")
+    p = sub.add_parser("pi", help="the models.json for Pi (~/.pi/agent/models.json) of one teammate")
+    p.add_argument("name", nargs="?", default="")
+    p.add_argument("--address", help="this machine's address as the teammates reach it (default: its host name)")
+    sub.add_parser("log")
+    a = ap.parse_args(argv)
+    what = a.what or "status"
+
+    if what == "init":
+        old = read_conf(need=False)
+        if old and not a.force:
+            raise Stop("there is a share config already (%s). --force writes it again (servers and keys stay)" % conf_path())
+        if not NAME.match(a.model):
+            raise Stop("the model name takes letters, digits, '.', '_' and '-': not %r" % a.model)
+        c = dict(old or {})
+        c.update({"model": a.model, "port": a.port, "host": a.host})
+        if a.context:
+            c["context"] = a.context
+        c.setdefault("servers", [])
+        c.setdefault("keys", {})
+        c.setdefault("kit_key", secrets.token_urlsafe(24))           # the kit's own: ./kit share check and the page
+        write_conf(c)
+        say("wrote %s: the name %s on port %d" % (conf_path(), a.model, a.port))
+        say("next:  ./kit share server add server1 http://127.0.0.1:8087      (this machine's instance)")
+        say("       ./kit share server add server2 http://<server2>:<port>     (the other server)")
+        say("       ./kit share key add <teammate>                             (one key each; none: no key needed)")
+        say("       ./kit share start --background")
+        return 0
+
+    conf = read_conf()
+    info, stt = status_now(conf)
+    if what == "server":
+        if a.how == "add":
+            if not NAME.match(a.name):
+                raise Stop("a server's name takes letters, digits, '.', '_' and '-': not %r" % a.name)
+            key = ""
+            if a.instance:
+                from . import serve, speed
+                ic, _kit = serve.instance(a.instance)
+                url, key = "http://127.0.0.1:%d" % int(ic.get("port") or 8087), speed.key_of(ic)
+            elif a.url:
+                url = server_url(a.url)
+            else:
+                raise Stop("give the server's address (for example http://10.0.0.2:8087) or --instance <name>")
+            if a.key_file:
+                try:
+                    key = open(a.key_file).read().strip()
+                except OSError as e:
+                    raise Stop("could not read %s (%s)" % (a.key_file, e.strerror))
+                finally:              # the page's own key file (kitlib/ui.py) is read once
+                    if os.path.dirname(os.path.abspath(a.key_file)) == share_dir() and os.path.basename(a.key_file).startswith(".key-"):
+                        try:
+                            os.remove(a.key_file)
+                        except OSError:
+                            pass
+            servers = [x for x in conf.get("servers") or [] if x["name"] != a.name]
+            twin = next((x for x in servers if server_url(x["url"]) == url), None)
+            if twin:
+                raise Stop("server %s has that address already: one address is one server (its engines are counted "
+                           "from its own /metrics)" % twin["name"])
+            spec = {"name": a.name, "url": url}
+            if key:
+                spec["key"] = key
+            for f in ("prefill", "decode"):
+                if getattr(a, f):
+                    spec[f] = getattr(a, f)
+            servers.append(spec)
+            conf["servers"] = servers
+            write_conf(conf)
+            say("server %s: %s%s%s" % (a.name, url, ", with its key" if key else "",
+                                        ". The running router takes it within 2 s" if info else ""))
+            return 0
+        if a.how == "remove":
+            if not any(x["name"] == a.name for x in conf.get("servers") or []):
+                raise Stop("no server %r" % a.name)
+            conf["servers"] = [x for x in conf.get("servers") or [] if x["name"] != a.name]
+            write_conf(conf)
+            say("server %s removed%s" % (a.name, "; requests running there finish" if info else ""))
+            return 0
+        raise Stop("./kit share server add <name> <url> | remove <name>")
+    if what == "key":
+        keys = conf.setdefault("keys", {})
+        if a.how == "add":
+            if not NAME.match(a.name):
+                raise Stop("a teammate's name takes letters, digits, '.', '_' and '-': not %r" % a.name)
+            if a.name in ("kit", "anyone"):
+                raise Stop("%r is a name the router uses itself (for ./kit share check, or for no key): choose another" % a.name)
+            if a.name in keys:
+                raise Stop("%s has a key already. To make a new one: ./kit share key remove %s, then add" % (a.name, a.name))
+            keys[a.name] = "sk-%s-%s" % (re.sub(r"[^a-z0-9]", "", conf.get("model", "").lower())[:12] or "share", secrets.token_urlsafe(24))
+            write_conf(conf)
+            say("a key for %s. Give it only to them; ./kit share pi %s prints their Pi config with it." % (a.name, a.name))
+            say("  %s" % keys[a.name])
+            return 0
+        if a.how == "remove":
+            if keys.pop(a.name, None) is None:
+                raise Stop("no teammate %r" % a.name)
+            write_conf(conf)
+            say("%s's key is removed%s" % (a.name, "; with no key left, anyone on the network may use the router" if not keys else ""))
+            return 0
+        for n in sorted(keys):
+            say("  %-16s %s" % (n, mask(keys[n])))
+        if not keys:
+            say("no keys: anyone on the network may use the router (./kit share key add <name>)")
+        return 0
+    if what == "start":
+        if info:
+            say("the router runs already (process %d): %s" % (info["pid"], address_of(info, conf)))
+            return 0
+        if not conf.get("servers"):
+            raise Stop("the config has no server yet: ./kit share server add server1 http://127.0.0.1:8087")
+        if not a.background:
+            return run_router(conf)
+        os.makedirs(share_dir(), exist_ok=True)
+        logf = open(share_dir("share.log"), "ab")
+        pr = subprocess.Popen([sys.executable, os.path.join(ROOT, "kit"), "share", "start"], stdout=logf, stderr=subprocess.STDOUT,
+                              stdin=subprocess.DEVNULL, cwd=ROOT, start_new_session=True)
+        for _ in range(40):
+            time.sleep(0.25)
+            got = running()
+            if got and got.get("pid") == pr.pid:
+                say("the router runs (process %d): %s, the name %s" % (pr.pid, address_of(got, conf), conf.get("model")))
+                say("  ./kit share status shows the servers; ./kit share stop ends it.  Its log: %s" % share_dir("share.log"))
+                return 0
+            if pr.poll() is not None:
+                break
+        tail = open(share_dir("share.log"), "rb").read()[-600:].decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise Stop("the router did not start:\n  " + "\n  ".join(tail))
+    if what == "stop":
+        if not info:
+            say("no router of the kit runs here")
+            return 0
+        os.kill(info["pid"], signal.SIGTERM)
+        for _ in range(40):
+            if not alive(info["pid"]):
+                break
+            time.sleep(0.25)
+        say("stopped the router (process %d). The servers behind it keep running." % info["pid"])
+        return 0
+    if what == "status":
+        if a.json:
+            say(json.dumps(stt or {"running": False}, indent=1))
+            return 0
+        show(conf, info, stt)
+        return 0
+    if what == "check":
+        if not info:
+            raise Stop("the router does not run: ./kit share start --background")
+        return check(conf, info, a.who)
+    if what == "pi":
+        keys = conf.get("keys") or {}
+        if keys and not a.name:
+            raise Stop("whose config? ./kit share pi <teammate>  (teammates: %s)" % ", ".join(sorted(keys)))
+        out = pi_config(conf, stt, a.name, address_of(info, conf, a.address and a.address.split(":")[0]))
+        say(json.dumps(out, indent=2))
+        return 0
+    if what == "log":
+        try:
+            text = open(share_dir("share.log"), "rb").read()[-8000:].decode("utf-8", "replace")
+            say(text.split("\n", 1)[1] if len(text) >= 8000 and "\n" in text else text)
+        except OSError:
+            say("no log yet")
+        return 0
+    raise Stop("unknown: ./kit share help")

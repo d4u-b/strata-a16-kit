@@ -185,6 +185,21 @@ def tune_state(name):
             "tests": speed.records(name)[-60:]}
 
 
+def share_state():
+    """The Share page: the router's config (keys masked), whether it runs, and what it says about its servers."""
+    from . import share
+    conf = share.read_conf(need=False)
+    if conf is None:
+        return {"conf": False}
+    info, st = share.status_now(conf)
+    return {"conf": True, "model": conf.get("model"), "port": conf.get("port"), "host": conf.get("host"),
+            "context": conf.get("context"), "address": share.address_of(info, conf),
+            "servers": [{"name": x["name"], "url": x["url"], "key": bool(x.get("key")), "prefill": x.get("prefill"),
+                         "decode": x.get("decode")} for x in conf.get("servers") or []],
+            "teammates": [{"name": n, "key": share.mask(k)} for n, k in sorted((conf.get("keys") or {}).items())],
+            "running": info, "status": st, "path": share.conf_path()}
+
+
 def state():
     c = cfg()
     from . import source
@@ -478,6 +493,8 @@ def action(name, p):
             (["--restart", restart] if restart else []) + (["--gpus", cards] if cards else []) + sizes(p), "serve:" + inst
     if name == "serve.status":
         return "What runs", ["serve", "status"], None
+    if name.startswith("share."):
+        return share_action(name, p)
     if name == "sync.status":
         return "Sync: status", ["sync", "status"], None
     if name == "sync.make":
@@ -501,6 +518,61 @@ def action(name, p):
             raise Bad("the harness arguments do not read: %s" % e)
         return "Round on %s" % inst, ["round", inst] + (["--name", rname] if rname else []) + (["--release", rel] if rel else []) + \
             flags(p, ("mock", "--mock"), ("force", "--force")) + (["--"] + extra if extra else []), "round"
+    raise Bad("the page asked for something the kit does not have: %s" % name)
+
+
+def share_action(name, p):
+    from . import share
+    if name == "share.init":
+        model = word(p, "model", share.NAME)
+        port = number(p, "port", 1024, 65535, need=True)
+        return "The name %s" % model, ["share", "init", "--model", model, "--port", str(port)] + flags(p, ("force", "--force")), "share"
+    if name == "share.server.add":
+        n = word(p, "name", share.NAME)
+        argv = ["share", "server", "add", n]
+        inst = word(p, "instance", need=False)
+        if inst:
+            argv += ["--instance", inst]
+        else:
+            url = str(p.get("url") or "").strip()
+            if not re.match(r"^(http://)?[A-Za-z0-9.\[\]:_-]{1,200}(/v1)?/?$", url):
+                raise Bad("give the server's address, for example http://10.0.0.2:8087")
+            argv.append(url)
+        key = str(p.get("key") or "").strip()
+        if key:                       # into a file the command reads and removes: a key is never on a command line
+            if not re.match(r"^[\x21-\x7e]{1,400}$", key):
+                raise Bad("that key has characters the kit does not take")
+            os.makedirs(share.share_dir(), exist_ok=True)
+            path = share.share_dir(".key-%s" % secrets.token_hex(6))
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.write(fd, key.encode())
+            os.close(fd)
+            argv += ["--key-file", path]
+        for f in ("prefill", "decode"):
+            v = number(p, f, 1, 100000)
+            if v:
+                argv += ["--" + f, str(v)]
+        return "Add the server %s" % n, argv, "share"
+    if name == "share.server.remove":
+        n = word(p, "name", share.NAME)
+        return "Remove the server %s" % n, ["share", "server", "remove", n], "share"
+    if name in ("share.key.add", "share.key.remove"):
+        n = word(p, "name", share.NAME)
+        return ("A key for %s" if name == "share.key.add" else "Remove the key of %s") % n, ["share", "key", name.split(".")[2], n], "share"
+    if name == "share.pi":
+        n = word(p, "name", share.NAME, need=False)
+        addr = str(p.get("address") or "").strip()
+        if addr and not re.match(r"^[A-Za-z0-9.:_-]{1,200}$", addr):
+            raise Bad("give the address as a host name or an IP address")
+        return "Pi config%s" % (" of " + n if n else ""), ["share", "pi"] + ([n] if n else []) + (["--address", addr] if addr else []), None
+    if name == "share.start":
+        return "Start the router", ["share", "start", "--background"], "share"
+    if name == "share.stop":
+        return "Stop the router", ["share", "stop"], "share"
+    if name == "share.check":
+        return "Check the router", ["share", "check"], None
+    if name == "share.status":
+        return "The router", ["share", "status"], None
     raise Bad("the page asked for something the kit does not have: %s" % name)
 
 
@@ -755,6 +827,8 @@ class Page(http.server.BaseHTTPRequestHandler):
                 return self.send(200, state())
             if url.path == "/api/live":
                 return self.send(200, live(srv.tasks))
+            if url.path == "/api/share":
+                return self.send(200, share_state())
             if url.path == "/api/tune":
                 return self.send(200, tune_state(q.get("instance", "")))
             if url.path == "/api/requests":
