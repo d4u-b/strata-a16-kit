@@ -23,8 +23,8 @@ HELP = """strata-a16-kit
   ./kit sync make|apply|status|forget  after that: one small file with only what the other machine lacks
   ./kit round ...                   a measurement round with the harness
   ./kit ui [--background|--stop]    the same commands as a web page (docs/UI.md)
-  ./kit share init|server|key|start|stop|status|check|pi|config   one model name for the team, in front of
-                                    Strata and llama-server servers; its settings in share.conf (docs/SHARE.md)
+  ./kit share init|server|key|start|stop|status|check|pi|config|mode   one model name for the team, in front of
+                                    Strata and llama-server servers; modes switch this machine's instances (docs/SHARE.md)
 
   -v before the command prints every command the kit runs.  Details: README.md, docs/
 """

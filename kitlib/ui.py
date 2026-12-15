@@ -187,7 +187,7 @@ def tune_state(name):
 
 def share_state():
     """The Share page: the router's config (keys masked), whether it runs, and what it says about its servers."""
-    from . import share
+    from . import models, share
     try:
         conf = share.read_conf(need=False)
     except Stop as e:                  # the file was edited by hand and does not read: say why, change nothing
@@ -196,7 +196,13 @@ def share_state():
     if conf is None:
         return {"conf": False, "path": share.conf_path()}
     info, st = share.status_now(conf)
+    try:
+        rows, states = share.modes_now(conf)
+        modes = [dict(m, plan=pl) for m, pl in rows]
+    except Stop as e:
+        modes, states = [{"name": "?", "error": str(e)}], {}
     return {"conf": True, "model": conf.get("model"), "port": conf.get("port"), "host": conf.get("host"),
+            "modes": modes, "mode": conf.get("mode"), "states": states, "instances": models.instances(),
             "context": conf.get("context"), "address": share.address_of(info, conf),
             "servers": [{"name": x["name"], "url": x["url"], "key": bool(x.get("key")), "prefill": x.get("prefill"),
                          "decode": x.get("decode"), "model": x.get("model"), "off": x.get("off")}
@@ -563,6 +569,29 @@ def share_action(name, p):
             if v:
                 argv += ["--" + f, str(v)]
         return "Add the server %s" % n, argv, "share"
+    if name == "share.mode":
+        n = word(p, "name", share.NAME)
+        return "Mode %s" % n, ["share", "mode", n] + flags(p, ("stop_others", "--stop-others"), ("plan", "--plan"), ("mock", "--mock")), \
+            None if p.get("plan") else "mode"
+    if name == "share.mode.add":
+        n = word(p, "name", share.NAME)
+        argv = ["share", "mode", "add", n]
+        for f in ("instances", "servers"):
+            v = p.get(f)
+            if isinstance(v, list):
+                for w in v:
+                    if not share.NAME.match(str(w)):
+                        raise Bad("%s: names only" % f)
+                argv += ["--" + f, ",".join(str(w) for w in v) or "-"]
+        about = " ".join(str(p.get("about") or "").split())
+        if about:
+            if len(about) > 200 or not re.match(r"^[^\x00-\x1f]*$", about):
+                raise Bad("a few words, at most 200 characters")
+            argv += ["--about", about]
+        return "The mode %s" % n, argv, "share"
+    if name == "share.mode.remove":
+        n = word(p, "name", share.NAME)
+        return "Remove the mode %s" % n, ["share", "mode", "remove", n], "share"
     if name == "share.server.check":
         return "Ask the servers", ["share", "server", "check"], None
     if name == "share.config":

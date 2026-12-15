@@ -88,7 +88,8 @@ from the server to the laptop.
 - **A change to the A16 patches:** [patches/README.md](patches/README.md).
 - **Looking for more speed:** [docs/TUNE.md](docs/TUNE.md): change a setting, test it, compare.
 - **Sharing with your team:** [docs/SHARE.md](docs/SHARE.md): one model name (for example `hdx-fast`) in front of
-  this machine's instance and other servers; a conversation's next turn goes back to the server that holds it.
+  this machine's instance and other servers (Strata or llama-server); a conversation's next turn goes back to the
+  server that holds it. Modes switch this machine's instances, for example between 2 + 2 and 1 + 3 cards.
 - **A measurement:** [harness/README.md](harness/README.md). What was measured so far: [results/RESULTS.md](results/RESULTS.md).
 
 ## Commands
@@ -109,7 +110,7 @@ from the server to the laptop.
 ./kit bundle [--images] [--release]
 ./kit sync make|apply|status|forget         small files after the first bundle (docs/SYNC.md)
 ./kit ui [--background|--stop|--url]        the same commands as a web page (docs/UI.md)
-./kit share init|server|key|start|stop|status|check|pi|config   one model name for the team, its settings in share.conf (docs/SHARE.md)
+./kit share init|server|key|start|stop|status|check|pi|config|mode   one model name for the team, its settings in share.conf (docs/SHARE.md)
 ```
 
 `./kit -v <command>` prints every command the kit runs. The kit itself needs Python 3.6 or newer, git, tar and

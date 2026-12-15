@@ -1141,9 +1141,74 @@
           field('This machine\'s address for them (for the Pi config)', h('input', { type: 'text', name: 'sh-addr', placeholder: 'its host name' })),
           h('div', { class: 'full row' }, button('Make a key', () => go('share.key.add', { name: val('sh-mate') }), 'primary'),
             h('span', { class: 'note' }, 'The key appears once in the output below the page, and in the Pi config. Pi reads it from ~/.pi/agent/models.json.'))));
-      return [card('The name', SH.data.path, P.top), card('Servers', 'behind the name', P.servers, P.ask, P.add), team, card('Requests', 'newest first', P.reqs)];
+      P.modes = h('div');
+      P.mInsts = h('div', { class: 'row' });
+      P.mSrvs = h('div', { class: 'row' });
+      P.mKeys = ['', ''];
+      P.mAdd = h('details', null, h('summary', null, 'Add a mode'), h('div', { class: 'form' },
+        field('Name', h('input', { type: 'text', name: 'sh-mname', placeholder: 'mode1' })),
+        field('A few words (optional)', h('input', { type: 'text', name: 'sh-mabout', placeholder: '2 + 2 cards here, and server2' })),
+        h('div', { class: 'full' }, h('div', { class: 'note' }, 'The instances on this machine that run in this mode (make one on the Serve page: New config, Kind: Router, layout 2+2)'), P.mInsts),
+        h('div', { class: 'full' }, h('div', { class: 'note' }, 'The router\'s servers in this mode. None ticked: they stay as they are.'), P.mSrvs),
+        h('div', { class: 'full row' }, button('Add the mode', () => go('share.mode.add', {
+          name: val('sh-mname'), about: val('sh-mabout'),
+          instances: list(SH.data.instances).filter((i) => val('sh-mi-' + i)),
+          servers: list(SH.data.servers).map((x) => x.name).filter((n) => val('sh-ms-' + n)) }), 'primary'),
+          h('span', { class: 'note' }, 'A mode with the name of one that is there changes it.'))));
+      return [card('The name', SH.data.path, P.top),
+        card('Modes', 'which instances run here', h('p', { class: 'note' }, 'Switching stops the instances of the other modes and starts this one\'s. While they load, the router sends the requests to the other servers.'), P.modes,
+          h('div', { class: 'row' }, check('sh-mmock', 'Mock engine: try a switch with no cards and no model')), P.mAdd),
+        card('Servers', 'behind the name', P.servers, P.ask, P.add), team, card('Requests', 'newest first', P.reqs)];
+    };
+    const MSTATE = { loaded: INST.loaded, loading: INST.loading, starting: INST.starting, stopped: INST.stopped,
+      'not running': ['idle', '', 'Not running'], 'no config': ['bad', '!', 'No config here'] };
+    const fillModes = (d) => {
+      const ik = list(d.instances).join(','), sk = list(d.servers).map((x) => x.name).join(',');
+      if (ik !== P.mKeys[0]) {                     // the boxes are made again only when the names change: ticks stay
+        P.mKeys[0] = ik;
+        P.mInsts.replaceChildren(...(list(d.instances).length ? list(d.instances).map((i) => check('sh-mi-' + i, i)) : [h('span', { class: 'muted' }, 'No instance yet: make one on the Serve page.')]));
+      }
+      if (sk !== P.mKeys[1]) {
+        P.mKeys[1] = sk;
+        P.mSrvs.replaceChildren(...list(d.servers).map((x) => check('sh-ms-' + x.name, x.name)));
+      }
+      const modes = list(d.modes);
+      if (modes.length && modes[0].error) { P.modes.replaceChildren(errNote(modes[0].error)); return; }
+      const busyTask = list(L.tasks).some((t) => t.state === 'running' && t.group === 'mode');
+      const rows = modes.map((m) => {
+        const pl = m.plan || {};
+        const insts = list(m.instances).map((i) => h('div', null, h('code', null, i), ' ', pill(...(MSTATE[(d.states || {})[i]] || MSTATE['not running']))));
+        const srv = m.servers ? m.servers.join(', ') + (pl.servers_off && pl.servers_off.length ? ' (' + pl.servers_off.join(', ') + ' off)' : '') : 'as they are';
+        const others = list(pl.blockers).map((b) => b[1]).filter((w, k, a) => a.indexOf(w) === k);
+        const kitOthers = others.filter((w) => list(d.instances).includes(w));
+        const what = (extra) => [(pl.stop.length || extra.length ? 'Stops ' + pl.stop.concat(extra).join(', ') + '; requests running there are cut off. ' : '')
+          + (pl.start.length ? 'Starts ' + pl.start.join(', ') + '. Loading takes a few minutes; meanwhile the router sends the requests to the other servers. ' : 'Its instances run already. ')
+          + (m.servers ? 'The router uses ' + m.servers.join(', ') + (pl.servers_off && pl.servers_off.length ? ', not ' + pl.servers_off.join(', ') : '') + '.' : '')];
+        const state = pl.state === 'on' ? pill('good', 'check', 'On') : pl.state === 'starting' ? pill('warn', '…', 'Starting') : h('span', { class: 'muted' }, 'Off');
+        const acts = [];
+        if (pl.missing && pl.missing.length) acts.push(h('div', { class: 'note' }, 'Make ' + pl.missing.join(', ') + ' on the Serve page first.'));
+        else if (others.length && kitOthers.length < others.length) acts.push(h('div', { class: 'note' }, 'The cards are held by ' + others.join(', ') + '.'));
+        else if (pl.state !== 'on' || (m.servers && pl.servers_off && list(d.servers).some((x) => m.servers.includes(x.name) === !!x.off))) {
+          if (kitOthers.length) {
+            acts.push(h('div', { class: 'note' }, 'Its cards are held by ' + kitOthers.join(', ') + ', which is in no mode.'));
+            acts.push(button('Switch, also stopping ' + kitOthers.join(', '), () => go('share.mode', { name: m.name, stop_others: true, mock: val('sh-mmock') },
+              ['Switch to ' + m.name + '?', what(kitOthers)[0], 'Switch']), 'small'));
+          } else {
+            const b = button('Switch to ' + m.name, () => go('share.mode', { name: m.name, mock: val('sh-mmock') }, ['Switch to ' + m.name + '?', what([])[0], 'Switch']), 'small primary');
+            if (busyTask) b.disabled = true;
+            acts.push(b);
+          }
+        }
+        acts.push(button('Remove', () => go('share.mode.remove', { name: m.name }, ['Remove the mode ' + m.name + '?', 'What runs keeps running. Only the mode goes from the file.', 'Remove']), 'small'));
+        return h('tr', null, h('td', null, h('strong', null, m.name), d.mode === m.name ? h('div', { class: 'note' }, 'chosen last') : ''),
+          h('td', null, m.about || ''), h('td', null, insts.length ? insts : h('span', { class: 'muted' }, '–')), h('td', null, srv), h('td', null, state),
+          h('td', null, h('div', { class: 'row' }, acts)));
+      });
+      P.modes.replaceChildren(rows.length ? table(['Mode', 'About', 'Instances here', 'Servers', 'State', ''], rows)
+        : h('p', { class: 'note' }, 'No mode yet. A mode names the instances that run on this machine, for example mode1 = qwen4-2-2 and mode2 = qwen4-1-3.'));
     };
     const fill = (d) => {
+      fillModes(d);
       const st = d.status || {};
       const on = !!d.running;
       const live = {};

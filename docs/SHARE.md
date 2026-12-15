@@ -134,16 +134,62 @@ with several engines: the router reads its engines and slots from the server its
 
 | Mode | On server1 | Context for the team |
 |---|---|---|
-| 1: 2 + 2 cards, and server2 | `./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --layout 2+2 --instance qwen4-2-2`, then `./kit serve start qwen4-2-2` | 128K: server2 has 128K, the 2+2 engines 256K |
-| 2: 1 + 3 cards, and server2 | `./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --layout 1+3 --instance qwen4-1-3`, then `./kit serve start qwen4-1-3` | 128K: the 1+3 layout has 128K on both engines |
+| 1: 2 + 2 cards, and server2 | the instance `qwen4-2-2`: layout 2+2 of the qwen4 recipe | 128K: server2 has 128K, the 2+2 engines 256K |
+| 2: 1 + 3 cards, and server2 | the instance `qwen4-1-3`: layout 1+3 | 128K: the 1+3 layout has 128K on both engines |
 
-Both layouts answer on port 8087, so the router's config stays the same. Stop one instance before you start the
-other (`./kit serve stop qwen4-2-2`). While server1 restarts, the router sends everything to server2.
+Make the two instances once, and name the two modes once:
+
+```sh
+./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --layout 2+2 --instance qwen4-2-2
+./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --layout 1+3 --instance qwen4-1-3
+./kit share mode add mode1 --instances qwen4-2-2 --about "2 + 2 cards here, and server2"
+./kit share mode add mode2 --instances qwen4-1-3 --about "1 + 3 cards here, and server2"
+```
+
+On the page: the Serve page makes the instances (New config, Kind: Router, layout 2+2 or 1+3), and the **Modes**
+card of the Share page names the modes (Add a mode). In `share.conf` a mode is a section:
+
+```ini
+[mode mode1]
+about = 2 + 2 cards here, and server2
+instances = qwen4-2-2
+```
+
+Then switch whenever you want, with the page's **Switch to** button or:
+
+```sh
+./kit share mode mode2         # switch to mode 2
+./kit share mode               # the modes, and which one is on
+./kit share mode mode1 --plan  # what a switch would do; changes nothing
+```
+
+A switch stops the instances of the other modes (requests running there are cut off), waits until their cards are
+free, starts this mode's instances and waits until they have loaded. The router keeps running: while server1
+loads, it sends all requests to server2, and afterwards it sees that server1 started again. Both layouts answer on
+port 8087, so the router's servers stay the same.
+
+Instances that are in no mode are left alone. When one of them holds the cards a mode needs (for example the 4-card
+instance you serve now), the switch stops before it changes anything and names it. Stop it on the Serve page, or
+switch with `--stop-others` (on the page: the button "Switch, also stopping …"). `--no-wait` returns once the
+instances are started. The page's tick box "Mock engine" (`--mock`) tries a switch with Strata's mock engine: no
+cards, no model.
 
 Mode 2 also works as two instances on two ports: `--variant 3gpu --instance qwen4-3gpu` on 8087 (256K) and
 `--variant 1gpu --instance qwen4-1gpu --port 8088`. Add the second one as its own server
-(`./kit share server add server1b http://127.0.0.1:8088`). A server that is not running is shown as down and gets no
-requests.
+(`./kit share server add server1b http://127.0.0.1:8088`) and give each mode its servers:
+
+```ini
+[mode mode1]
+instances = qwen4-2-2
+servers = server1, server2              # server1b is off in this mode
+
+[mode mode2b]
+instances = qwen4-3gpu, qwen4-1gpu
+servers = server1, server1b, server2
+```
+
+`servers =` turns the router's other servers off (`off = yes`) when you switch to that mode. Without it, a switch
+leaves the servers as they are.
 
 The kit has no measurement of the team's speed in either mode. Try both with your team's real work and compare the
 Share page's request list.
@@ -232,6 +278,9 @@ and skip the router. To stop that, set `"host": "127.0.0.1"` in the instance's c
 | `./kit share server remove NAME` | requests running there finish |
 | `./kit share server check [NAME]` | ask the servers now what they are: kind, model, context, slots |
 | `./kit share config` | print `share.conf` with the keys masked |
+| `./kit share mode` | the modes, and which one is on |
+| `./kit share mode NAME [--plan] [--no-wait] [--stop-others] [--mock]` | switch this machine to a mode |
+| `./kit share mode add NAME --instances A,B [--servers X,Y] [--about TEXT]` / `mode remove NAME` | the modes; add again with the same name changes it |
 | `./kit share key add NAME` / `key remove NAME` / `key list` | the teammates' keys (`list` masks them) |
 | `./kit share start [--background]` / `stop` | the router (the servers keep running when it stops) |
 | `./kit share status [--json]` | the servers, their state, the last requests |
@@ -266,6 +315,13 @@ Everything here ran on the laptop, not on the A16 or A2 cards. The details are i
   four teammates at once kept their conversations on one server each, later turns on it were cached, its speeds
   were learned from its `timings`, `model =` changed the name it got, a 150K prompt went to the 256K server,
   `off = yes` sent it nothing, `--no-slots` and a restart were handled.
+- Modes, with Strata's mock engine in the kit's run image (podman, no cards) and the router running: three modes on
+  one port and a second one, as for 2+2, 1+3 and 3gpu + 1gpu. Each switch stopped and started the right instances
+  (about 10 s each with the mock engine; the real model takes minutes to load), turned the servers on and off, and
+  70 requests sent during a switch were all answered by the other server. Switching to the mode that is on did
+  nothing; a mode with an instance that has no config, an unknown server or a mistake in the file was named. What
+  holds the cards was checked with made-up cards only: the laptop has none. The same on the page: add modes with the
+  form, switch with the mock engine, remove a mode.
 - The config file: the commands kept notes written by hand, a file with a mistake was named with its line while the
   router kept the last good one, `./kit share config` masked every key, and the old `share.json` moved into
   `share.conf`.

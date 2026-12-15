@@ -105,12 +105,29 @@ kit_key = {kit_key}
 # url = http://10.0.0.2:8084
 # key = the-key-it-wants
 
+# Modes: which of this machine's instances run, and which servers the router uses.  ./kit share mode NAME (or the
+# Share page) switches: it stops the instances of the other modes, starts this one's, and turns servers on and off.
+#   instances  the kit's instances on this machine in this mode, by commas (./kit serve status lists them)
+#   servers    the router's servers in this mode, by commas; the others are off.  Left out: the servers stay as they are
+#   about      a few words for the page
+#
+# For example:
+# [mode mode1]
+# about = 2 + 2 cards here, and server2
+# instances = qwen4-2-2
+#
+# [mode mode2]
+# about = 1 + 3 cards here, and server2
+# instances = qwen4-1-3
+
 # Teammates: one line each, name = key.  No line: no key needed, anyone on the network may use the router.
 # ./kit share key add NAME makes a key and writes the line.
 [teammates]
 """
 SERVER_KEYS = ("url", "key", "model", "prefill", "decode", "off")
-ROUTER_KEYS = ("model", "host", "port", "context", "kit_key")
+ROUTER_KEYS = ("model", "host", "port", "context", "kit_key", "mode")
+MODE_KEYS = ("instances", "servers", "about")
+MODE_WORDS = ("add", "remove", "list")       # ./kit share mode add|remove|list; any other word is a mode to switch to
 YES, NO = ("yes", "true", "on", "1"), ("no", "false", "off", "0", "")
 HEADER = re.compile(r"^\s*\[([^\]]*)\]\s*(?:[#;].*)?$")
 OPTION = re.compile(r"^\s*([^#;\s\[][^=:]*?)\s*[=:]")
@@ -156,6 +173,7 @@ def parse_conf(text, where):
             c["port"] = number(sec, "port", int, 1, 65535) or 8100
             c["context"] = number(sec, "context", int, 1024, 1 << 24)
             c["kit_key"] = cp.get(sec, "kit_key", fallback="").strip()
+            c["mode"] = cp.get(sec, "mode", fallback="").strip()
         elif sec.startswith("server ") or sec == "server":
             name = sec[7:].strip()
             if not NAME.match(name):
@@ -181,6 +199,25 @@ def parse_conf(text, where):
             c["servers"].append({"name": name, "url": url, "key": cp.get(sec, "key", fallback="").strip(), "model": model,
                                  "prefill": number(sec, "prefill", float, 1, 1e6), "decode": number(sec, "decode", float, 0.1, 1e5),
                                  "off": off in YES})
+        elif sec.startswith("mode ") or sec == "mode":
+            name = sec[5:].strip()
+            if not NAME.match(name) or name in MODE_WORDS:
+                bad("[%s]: a mode's name, letters, digits, '.', '_' and '-' (not %s), comes after the word mode: [mode mode1]"
+                    % (sec, ", ".join(MODE_WORDS)))
+            extra = [k for k in cp[sec] if k not in MODE_KEYS]
+            if extra:
+                bad("[%s] has %s; it takes %s" % (sec, ", ".join(extra), ", ".join(MODE_KEYS)))
+            m = {"name": name, "about": cp.get(sec, "about", fallback="").strip()}
+            for k in ("instances", "servers"):
+                v = cp.get(sec, k, fallback=None)
+                words = [w.strip() for w in (v or "").split(",") if w.strip()]
+                for w in words:
+                    if not NAME.match(w):
+                        bad("in [%s], %s = %s: names by commas, for example qwen4-2-2, qwen4-1gpu" % (sec, k, v.strip()))
+                m[k] = words if v is not None and words else None
+            if not m["instances"] and not m["servers"]:
+                bad("[%s] needs instances = (the kit's instances it runs) or servers = (the router's servers it uses)" % sec)
+            c.setdefault("modes", []).append(m)
         elif sec == "teammates":
             for k in cp[sec]:
                 v = cp.get(sec, k).strip()
@@ -189,7 +226,15 @@ def parse_conf(text, where):
                 if v:
                     c["keys"][k] = v
         else:
-            bad("[%s]: the file takes [router], [server NAME] and [teammates]" % sec)
+            bad("[%s]: the file takes [router], [server NAME], [mode NAME] and [teammates]" % sec)
+    c.setdefault("modes", [])
+    names = set(x["name"] for x in c["servers"])
+    for m in c["modes"]:
+        unknown = [w for w in m["servers"] or [] if w not in names]
+        if unknown:
+            bad("in [mode %s], servers = has %s, which is no [server ...] of the file" % (m["name"], ", ".join(unknown)))
+    if c["mode"] and c["mode"] not in [m["name"] for m in c["modes"]]:
+        c["mode"] = ""                       # its section was taken out: no mode is chosen
     on = [x for x in c["servers"] if not x["off"]]
     for i, x in enumerate(on):
         twin = next((y for y in on[:i] if y["url"] == x["url"]), None)
@@ -253,7 +298,7 @@ def edit_conf(section, items):
     if sec is None:
         new = ["[%s]" % section] + ["%s = %s" % (k, v) for k, v in items if v is not None]
         tm = next((x for x in sections_of(lines) if x[0] == "teammates"), None)
-        if section.startswith("server ") and tm:                 # servers go above the teammates and their notes
+        if section.startswith(("server ", "mode ")) and tm:      # servers and modes go above the teammates and their notes
             at = tm[1]
             while at > 0 and lines[at - 1].lstrip().startswith(("#", ";")):
                 at -= 1
@@ -306,6 +351,193 @@ def moved_from_json():
         edit_conf("teammates", [(n, k)])
     os.replace(share_dir("share.json"), share_dir("share.json.old"))
     say("note: the share config moved to %s (the old one is %s)" % (conf_path(), share_dir("share.json.old")))
+
+
+# ---------------------------------------------------------------- modes: which instances run on this machine
+
+RUNS = ("loaded", "loading", "starting")
+
+
+def instance_states(names):
+    """{instance: loaded, loading, starting, stopped (its container ended), not running, or no config}."""
+    from . import models, serve
+    from .core import podman, run
+    names = list(names)
+    if not names:
+        return {}
+    out = run([podman(), "ps", "-a", "--filter", "label=" + serve.LABEL, "--format",
+               "{{index .Labels \"%s\"}}|{{.Status}}" % serve.LABEL], check=False, capture=True)
+    cont = {}
+    for line in (out or "").splitlines():
+        n, st = (line.split("|") + [""])[:2]
+        cont[n.strip()] = st.strip()
+    have = set(models.instances())
+    res = {}
+    for n in names:
+        st = cont.get(n)
+        if n not in have:
+            res[n] = "no config"
+        elif st is None:
+            res[n] = "not running"
+        elif not st.lower().startswith("up"):
+            res[n] = "stopped"
+        else:
+            port = int((read_json(models.config_path(n), {}) or {}).get("port") or 0)
+            answers, loaded, _ = serve.health(port, 1) if port else (False, False, "")
+            res[n] = "loaded" if loaded else "loading" if answers else "starting"
+    return res
+
+
+def managed(conf):
+    """The instances that some mode names, in order."""
+    got = []
+    for m in conf.get("modes") or []:
+        for i in m["instances"] or []:
+            if i not in got:
+                got.append(i)
+    return got
+
+
+def cards_of(name):
+    """(how many cards the instance needs, "auto" or the host's cards it is set to)."""
+    from . import models, serve
+    cfg, kit = serve.instance(name)
+    n = sum(len(e) for e in models.engine_cards(cfg))
+    want = kit.get("host_gpus")
+    return n, "auto" if want == "auto" else [int(g) for g in (want or range(n))]
+
+
+def plan_of(conf, m, states, held, here):
+    """What switching to mode m does: the instances it stops and starts, the servers it turns on and off, and what
+    holds the cards it needs (instances of no mode, other programs).  held: {card: who}, from serve.taken()."""
+    mine = m["instances"] or []
+    stop = [i for i in managed(conf) if i not in mine and states.get(i) in RUNS]
+    start = [i for i in mine if states.get(i) not in RUNS]
+    missing = [i for i in mine if states.get(i) == "no config"]
+    blockers = []
+    if here:
+        busy = dict((c, w) for c, w in held.items() if w not in stop)
+        free = [c for c in here if c not in busy]
+        for i in start:
+            if i in missing:
+                continue
+            n, want = cards_of(i)
+            if want == "auto":
+                if len(free) >= n:
+                    free = free[n:]
+                else:
+                    blockers += [(c, w) for c, w in sorted(busy.items()) if (c, w) not in blockers]
+            else:
+                for c in want:
+                    if c in free:
+                        free.remove(c)
+                    elif (c, busy.get(c, "no such card here")) not in blockers:
+                        blockers.append((c, busy.get(c, "no such card here")))
+    names = [x["name"] for x in conf["servers"]]
+    on = list(m["servers"]) if m["servers"] is not None else None
+    return {"name": m["name"], "stop": stop, "start": start, "missing": missing, "blockers": blockers,
+            "servers_on": on, "servers_off": [x for x in names if x not in on] if on is not None else None,
+            "state": "on" if not stop and all(states.get(i) == "loaded" for i in mine) else
+                     "starting" if not stop and all(states.get(i) in RUNS for i in mine) else "off"}
+
+
+def modes_now(conf):
+    """[(mode, its plan)], and the states of the instances, asked now."""
+    from . import serve
+    states = instance_states(managed(conf))
+    here = serve.cards_here()
+    held = serve.taken()[0] if here else {}
+    return [(m, plan_of(conf, m, states, held, here)) for m in conf["modes"]], states
+
+
+def show_modes(conf):
+    rows, states = modes_now(conf)
+    if not rows:
+        say("no mode yet. ./kit share mode add mode1 --instances qwen4-2-2 --about '2 + 2 cards here, and server2'")
+        return
+    for m, pl in rows:
+        say("  %-10s %-8s %s%s" % (m["name"], pl["state"], m["about"] or "",
+                                   "   (the one chosen last)" if conf.get("mode") == m["name"] else ""))
+        if m["instances"]:
+            say("             instances: %s" % ", ".join("%s (%s)" % (i, states.get(i)) for i in m["instances"]))
+        say("             servers:   %s" % (", ".join(m["servers"]) + ", the others off" if m["servers"] is not None else "as they are"))
+
+
+def say_plan(pl):
+    say("  stops:   %s" % (", ".join(pl["stop"]) or "nothing"))
+    say("  starts:  %s" % (", ".join(pl["start"]) or "nothing (its instances run)"))
+    if pl["servers_on"] is not None:
+        say("  servers: %s on%s" % (", ".join(pl["servers_on"]) or "none",
+                                    "; %s off" % ", ".join(pl["servers_off"]) if pl["servers_off"] else ""))
+    for c, w in pl["blockers"]:
+        say("  card %d is held by %s" % (c, w))
+
+
+def switch(conf, name, wait=True, stop_others=False, mock=False, dry=False):
+    """Switch this machine to a mode."""
+    from . import models, serve
+    m = next((x for x in conf["modes"] if x["name"] == name), None)
+    if not m:
+        raise Stop("no mode %r in %s. Modes: %s" % (name, conf_path(), ", ".join(x["name"] for x in conf["modes"]) or "none yet"))
+    rows, _states = modes_now(conf)
+    pl = [p for x, p in rows if x["name"] == name][0]
+    say("mode %s%s:" % (name, " (%s)" % m["about"] if m["about"] else ""))
+    say_plan(pl)
+    if pl["missing"]:
+        raise Stop("%s has no config on this machine. Make it first: on the Serve page (New config; Kind: Router for a "
+                   "layout such as 2+2), or ./kit model config <recipe> --layout 2+2 --instance %s"
+                   % (", ".join(pl["missing"]), pl["missing"][0]))
+    kit_insts = set(models.instances())
+    others = sorted(set(w for _c, w in pl["blockers"] if w in kit_insts))
+    progs = [(c, w) for c, w in pl["blockers"] if w not in kit_insts]
+    if progs:
+        raise Stop("the cards are not free: %s. The kit cannot free them; stop that program first."
+                   % "; ".join("card %d: %s" % x for x in progs))
+    if others and not stop_others:
+        raise Stop("the cards it needs are held by %s, which is in no mode. Stop it first (./kit serve stop %s, or on the "
+                   "Serve page), or switch with --stop-others (on the page: tick 'also stop')." % (", ".join(others), others[0]))
+    if dry:
+        say("  (nothing changed: --plan)")
+        return 0
+    if pl["state"] == "on" and not others and (pl["servers_on"] is None or not changes_servers(conf, pl)):
+        edit_conf("router", [("mode", name)])
+        say("it is in mode %s already" % name)
+        return 0
+    edit_conf("router", [("mode", name)])
+    if pl["servers_on"] is not None:                           # the running router takes it within 2 s
+        for x in conf["servers"]:
+            edit_conf("server " + x["name"], [("off", None if x["name"] in pl["servers_on"] else "yes")])
+    stopping = pl["stop"] + [i for i in others if i not in pl["stop"]]
+    freed = []
+    for i in stopping:
+        freed += [int(c) for c in (serve.container(i) or {}).get("cards", "").split(",") if c.strip().isdigit()]
+        serve.stop(i)
+    for _ in range(60 if freed else 0):                        # the driver frees the memory a moment after the stop
+        if not [1 for _i, used, _t in serve.cards_in_use(freed) if used > serve.BUSY_MIB]:
+            break
+        time.sleep(1)
+    started = []
+    for i in pl["start"]:
+        rc = serve.start(i, mock=mock, wait=False, replace=True)
+        if rc:
+            raise Stop("%s did not start (above). Mode %s is chosen; ./kit share mode %s tries again." % (i, name, name))
+        started.append(i)
+    if not wait:
+        say("started %s; they load now (./kit share mode shows when they are ready)" % (", ".join(started) or "nothing"))
+        return 0
+    bad = []
+    for i in started:
+        cfg, _kit = serve.instance(i)
+        if serve.ready(i, cfg, int(cfg.get("port") or 8087), mock):
+            bad.append(i)
+    if bad:
+        raise Stop("%s did not get ready (above). The router sends their requests to the other servers meanwhile." % ", ".join(bad))
+    say("mode %s is on%s" % (name, ": %s ready" % ", ".join(started) if started else ""))
+    return 0
+
+
+def changes_servers(conf, pl):
+    return any((x["name"] in pl["servers_on"]) == bool(x["off"]) for x in conf["servers"])
 
 
 def masked_text():
@@ -1313,6 +1545,17 @@ def main(argv):
     p.add_argument("--address", help="this machine's address as the teammates reach it (default: its host name)")
     sub.add_parser("log")
     sub.add_parser("config", help="print the config file (keys masked)")
+    md = sub.add_parser("mode", help="modes: which instances run here; ./kit share mode NAME switches to one")
+    md.add_argument("verb", nargs="?", default="list", metavar="MODE|add|remove|list", help="a mode to switch to, or add, remove, list")
+    md.add_argument("name", nargs="?", help="the mode, after add or remove")
+    md.add_argument("--instances", help="add: the kit's instances on this machine in this mode, by commas")
+    md.add_argument("--servers", help="add: the router's servers in this mode, by commas (the others are off); "
+                                      "'-' takes the line out (the servers stay as they are)")
+    md.add_argument("--about", help="add: a few words for the page")
+    md.add_argument("--plan", action="store_true", help="say what the switch would do; change nothing")
+    md.add_argument("--no-wait", action="store_true", help="start the instances and return; they load meanwhile")
+    md.add_argument("--stop-others", action="store_true", help="also stop instances of no mode that hold the cards it needs")
+    md.add_argument("--mock", action="store_true", help="a try: start the instances with Strata's mock engine (no cards, no model)")
     a = ap.parse_args(argv)
     what = a.what or "status"
 
@@ -1334,6 +1577,35 @@ def main(argv):
         say("       ./kit share key add <teammate>                             (one key each; none: no key needed)")
         say("       ./kit share start --background")
         return 0
+    if what == "mode":
+        conf = read_conf()
+        if a.verb == "list":
+            say("modes, in %s:" % conf_path())
+            show_modes(conf)
+            return 0
+        if a.verb in ("add", "remove"):
+            if not a.name or not NAME.match(a.name) or a.name in MODE_WORDS:
+                raise Stop("give the mode's name: letters, digits, '.', '_' and '-' (not add, remove or list)")
+            if a.verb == "remove":
+                if not drop_section("mode " + a.name):
+                    raise Stop("no mode %r in %s" % (a.name, conf_path()))
+                if conf.get("mode") == a.name:
+                    edit_conf("router", [("mode", None)])
+                say("mode %s removed (what runs keeps running)" % a.name)
+                return 0
+            old = next((x for x in conf["modes"] if x["name"] == a.name), None)
+            items = [("about", " ".join(a.about.split()) or None)] if a.about is not None else []
+            for f in ("instances", "servers"):
+                v = getattr(a, f)
+                if v is not None:
+                    items.append((f, None if v.strip() in ("", "-") else ", ".join(w.strip() for w in v.split(",") if w.strip())))
+            if not old and not a.instances and not a.servers:
+                raise Stop("a new mode needs --instances (the kit's instances it runs here) or --servers")
+            edit_conf("mode " + a.name, items)
+            say("mode %s %s in %s" % (a.name, "changed" if old else "added", conf_path()))
+            show_modes(read_conf())
+            return 0
+        return switch(conf, a.verb, wait=not a.no_wait, stop_others=a.stop_others, mock=a.mock, dry=a.plan)
     if what == "config":
         read_conf()
         say("# %s  (keys masked here; the file has them)" % conf_path())
