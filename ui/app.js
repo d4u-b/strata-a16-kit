@@ -1135,7 +1135,25 @@
           h('span', { class: 'note' }, 'Strata or llama-server. One address is one server, also a router of the kit with several engines (its engines are counted). The router takes a change within 2 s.'))));
       P.ask = h('div', { class: 'row' }, button('Ask the servers now', () => go('share.server.check', {}), 'small'),
         h('span', { class: 'note' }, 'What each server is, its context and its slots, asked now; works when the router is stopped too.'));
-      const team = h('section', { class: 'card' }, h('header', null, h('h2', null, 'Teammates'), P.teamSub), P.mates,
+      const LIM = [['at_once', 'Requests at once'], ['max_prompt', 'Prompt, tokens at most'], ['max_output', 'Answer, tokens at most (thinking included)'],
+        ['prefill_per_hour', 'Read in an hour, tokens'], ['decode_per_hour', 'Answered in an hour, tokens']];
+      P.limWho = h('select', { name: 'sh-lwho' });
+      const limFill = () => {                      // the form shows the limits of whom it is for
+        const d = SH.data || {};
+        const t = P.limWho.value === 'all' ? { own: d.limits || {} } : list(d.teammates).find((m) => m.name === P.limWho.value) || { own: {} };
+        for (const [k] of LIM) { const el = document.querySelector('#view [name="sh-l-' + k + '"]'); if (el) el.value = t.own[k] || ''; }
+      };
+      P.limWho.addEventListener('change', limFill);
+      P.lim = h('details', null, h('summary', null, 'Limits'), h('div', { class: 'form' },
+        field('For', P.limWho),
+        ...LIM.map(([k, label]) => field(label, h('input', { type: 'number', name: 'sh-l-' + k, min: '0', placeholder: 'no limit' }))),
+        h('div', { class: 'full row' }, button('Set the limits', () => {
+          const params = { name: P.limWho.value };
+          for (const [k] of LIM) params[k] = val('sh-l-' + k);
+          go('share.limit', params);
+        }, 'primary'), h('span', { class: 'note' }, 'Empty: no limit. A teammate\'s own limits go over the ones for everyone. More requests than "at once" wait for one of theirs to end; over an hour\'s tokens, the router answers 429 until the hour has room.'))));
+      P.limFill = limFill;
+      const team = h('section', { class: 'card' }, h('header', null, h('h2', null, 'Teammates'), P.teamSub), P.mates, P.lim,
         h('div', { class: 'form' },
           field('A teammate', h('input', { type: 'text', name: 'sh-mate', placeholder: 'alice' })),
           field('This machine\'s address for them (for the Pi config)', h('input', { type: 'text', name: 'sh-addr', placeholder: 'its host name' })),
@@ -1248,9 +1266,24 @@
       if (!srvRows.length) P.add.open = true;
       const mates = list(d.teammates);
       P.teamSub.textContent = mates.length ? 'each with a key' : 'no keys: anyone on the network may use it';
-      P.mates.replaceChildren(mates.length ? table(['Name', 'Key', ''], mates.map((m) => h('tr', null, h('td', null, h('strong', null, m.name)), h('td', null, h('code', null, m.key)),
+      const whoKey = ['all'].concat(mates.map((m) => m.name)).join(',');
+      if (P.limWho.dataset.names !== whoKey) {      // made again only when the names change: the choice stays
+        const was = P.limWho.value;
+        P.limWho.dataset.names = whoKey;
+        P.limWho.replaceChildren(h('option', { value: 'all' }, 'Everyone'), ...mates.map((m) => h('option', { value: m.name }, m.name)));
+        if (whoKey.split(',').includes(was)) P.limWho.value = was;
+        P.limFill();
+      }
+      const users = st.users || {};
+      const short = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e4 ? Math.round(n / 1e3) + 'K' : String(n));
+      const limShort = (l) => [l.at_once ? l.at_once + ' at once' : '', l.max_prompt ? 'prompt ≤ ' + short(l.max_prompt) : '', l.max_output ? 'answer ≤ ' + short(l.max_output) : '',
+        l.prefill_per_hour ? short(l.prefill_per_hour) + ' read/h' : '', l.decode_per_hour ? short(l.decode_per_hour) + ' answered/h' : ''].filter(Boolean).join(', ') || 'none';
+      P.mates.replaceChildren(mates.length ? table(['Name', 'Key', 'Now', 'Last hour: read / answered', 'Limits', ''], mates.map((m) => { const u = users[m.name]; return h('tr', null, h('td', null, h('strong', null, m.name)), h('td', null, h('code', null, m.key)),
+        h('td', { class: 'num' }, u ? u.running + ' running' + (u.waiting ? ', ' + u.waiting + ' waiting' : '') : '–'),
+        h('td', { class: 'num' }, u ? short(u.read_hour) + ' / ' + short(u.out_hour) + (u.refused ? ' (' + u.refused + ' refused)' : '') : '–'),
+        h('td', null, limShort(m.limits || {})),
         h('td', null, h('div', { class: 'row' }, button('Pi config', () => go('share.pi', { name: m.name, address: val('sh-addr') }), 'small'),
-          button('Remove', () => go('share.key.remove', { name: m.name }, ['Remove the key of ' + m.name + '?', 'Their requests are refused within 2 s.', 'Remove']), 'small'))))))
+          button('Remove', () => go('share.key.remove', { name: m.name }, ['Remove the key of ' + m.name + '?', 'Their requests are refused within 2 s.', 'Remove']), 'small')))); }))
         : '');
       const recent = list(st.recent);
       P.reqs.replaceChildren(recent.length ? table(['Time', 'Who', 'API', 'Server', 'Status', 'Prompt, about', 'Cached', 'Answer', 'Took'], recent.slice(0, 25).map((r) => h('tr', null,

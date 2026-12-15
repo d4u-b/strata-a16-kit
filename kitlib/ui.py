@@ -207,7 +207,9 @@ def share_state():
             "servers": [{"name": x["name"], "url": x["url"], "key": bool(x.get("key")), "prefill": x.get("prefill"),
                          "decode": x.get("decode"), "model": x.get("model"), "off": x.get("off")}
                         for x in conf.get("servers") or []],
-            "teammates": [{"name": n, "key": share.mask(k)} for n, k in sorted((conf.get("keys") or {}).items())],
+            "teammates": [{"name": n, "key": share.mask(k), "limits": share.limits_in(conf, n), "own": (conf.get("limits") or {}).get(n) or {}}
+                          for n, k in sorted((conf.get("keys") or {}).items())],
+            "limits": (conf.get("limits") or {}).get("*") or {},
             "running": info, "status": st, "path": share.conf_path()}
 
 
@@ -589,6 +591,18 @@ def share_action(name, p):
                 raise Bad("a few words, at most 200 characters")
             argv += ["--about", about]
         return "The mode %s" % n, argv, "share"
+    if name == "share.limit":
+        n = str(p.get("name") or "")
+        if n != "all":
+            n = word(p, "name", share.NAME)
+        argv = ["share", "limit", n]
+        for k in share.LIMIT_KEYS:
+            v = p.get(k)
+            if v is None:
+                continue
+            v = 0 if str(v).strip() == "" else number(p, k, 0, share.LIMIT_MAX[k])
+            argv += ["--" + k.replace("_", "-"), str(v or 0)]
+        return "Limits of %s" % ("everyone" if n == "all" else n), argv, "share"
     if name == "share.mode.remove":
         n = word(p, "name", share.NAME)
         return "Remove the mode %s" % n, ["share", "mode", "remove", n], "share"

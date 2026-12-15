@@ -121,6 +121,23 @@ kit_key = {kit_key}
 # about = 1 + 3 cards here, and server2
 # instances = qwen4-1-3
 
+# Limits (optional).  [limits] is for every teammate; [limits NAME] for one of them, over the [limits] ones.
+#   at_once           requests of one teammate at the same time; more wait for one of theirs to end (10 minutes at most)
+#   max_prompt        tokens of one prompt, counted as the router estimates them; their Pi config gets it as its
+#                     contextWindow, so that Pi compacts the conversation before
+#   max_output        tokens of one answer, the thinking included: the request's own limit is lowered to it
+#   prefill_per_hour  prompt tokens the servers read for them in the last hour (what a server had cached is not counted)
+#   decode_per_hour   answer tokens in the last hour
+#   No line, or 0: no limit.  ./kit share limit NAME --at-once 2 ... writes them.
+#
+# For example:
+# [limits]
+# at_once = 2
+#
+# [limits alice]
+# at_once = 3
+# decode_per_hour = 200000
+
 # Teammates: one line each, name = key.  No line: no key needed, anyone on the network may use the router.
 # ./kit share key add NAME makes a key and writes the line.
 [teammates]
@@ -128,6 +145,8 @@ kit_key = {kit_key}
 SERVER_KEYS = ("url", "key", "model", "prefill", "decode", "off")
 ROUTER_KEYS = ("model", "host", "port", "context", "kit_key", "mode")
 MODE_KEYS = ("instances", "servers", "about")
+LIMIT_KEYS = ("at_once", "max_prompt", "max_output", "prefill_per_hour", "decode_per_hour")
+LIMIT_MAX = {"at_once": 64, "max_prompt": 1 << 24, "max_output": 1 << 20, "prefill_per_hour": 10 ** 10, "decode_per_hour": 10 ** 10}
 MODE_WORDS = ("add", "remove", "list")       # ./kit share mode add|remove|list; any other word is a mode to switch to
 YES, NO = ("yes", "true", "on", "1"), ("no", "false", "off", "0", "")
 HEADER = re.compile(r"^\s*\[([^\]]*)\]\s*(?:[#;].*)?$")
@@ -219,6 +238,19 @@ def parse_conf(text, where):
             if not m["instances"] and not m["servers"]:
                 bad("[%s] needs instances = (the kit's instances it runs) or servers = (the router's servers it uses)" % sec)
             c.setdefault("modes", []).append(m)
+        elif sec == "limits" or sec.startswith("limits "):
+            who = sec[7:].strip() or "*"
+            if who != "*" and not NAME.match(who):
+                bad("[%s]: a teammate's name comes after the word limits: [limits alice]; [limits] is for everyone" % sec)
+            extra = [k for k in cp[sec] if k not in LIMIT_KEYS]
+            if extra:
+                bad("[%s] has %s; it takes %s" % (sec, ", ".join(extra), ", ".join(LIMIT_KEYS)))
+            lim = {}
+            for k in LIMIT_KEYS:
+                v = number(sec, k, int, 0, LIMIT_MAX[k])
+                if v:
+                    lim[k] = v
+            c.setdefault("limits", {})[who] = lim
         elif sec == "teammates":
             for k in cp[sec]:
                 v = cp.get(sec, k).strip()
@@ -227,8 +259,12 @@ def parse_conf(text, where):
                 if v:
                     c["keys"][k] = v
         else:
-            bad("[%s]: the file takes [router], [server NAME], [mode NAME] and [teammates]" % sec)
+            bad("[%s]: the file takes [router], [server NAME], [mode NAME], [limits], [limits NAME] and [teammates]" % sec)
     c.setdefault("modes", [])
+    c.setdefault("limits", {})
+    for who in c["limits"]:
+        if who != "*" and who not in c["keys"]:
+            bad("[limits %s]: there is no teammate %s in [teammates] (./kit share key add %s)" % (who, who, who))
     names = set(x["name"] for x in c["servers"])
     for m in c["modes"]:
         unknown = [w for w in m["servers"] or [] if w not in names]
@@ -299,7 +335,7 @@ def edit_conf(section, items):
     if sec is None:
         new = ["[%s]" % section] + ["%s = %s" % (k, v) for k, v in items if v is not None]
         tm = next((x for x in sections_of(lines) if x[0] == "teammates"), None)
-        if section.startswith(("server ", "mode ")) and tm:      # servers and modes go above the teammates and their notes
+        if section.startswith(("server ", "mode ", "limits")) and tm:      # above the teammates and their notes
             at = tm[1]
             while at > 0 and lines[at - 1].lstrip().startswith(("#", ";")):
                 at -= 1
@@ -786,6 +822,12 @@ class Share(object):
         self.started = time.time()
         self.stopping = threading.Event()
         self.conf_mtime = 0
+        self.bpt = BYTES_PER_TOKEN              # bytes of a request per prompt token, learned from the servers' answers
+        self.ulock = threading.Lock()           # the teammates' running requests and their last hour
+        self.turn = threading.Condition(self.ulock)
+        self.running_by, self.waiting_by, self.refused_by = {}, {}, {}
+        self.usage, self.usage_dirty = {}, False         # who -> deque of (time, tokens read, tokens answered)
+        self.limits = {}
         self.load(conf)
 
     def load(self, conf):
@@ -810,6 +852,115 @@ class Share(object):
             self.keys = dict(conf.get("keys") or {})
             self.kit_key = str(conf.get("kit_key") or "")
             self.context = conf.get("context")
+            self.limits = dict(conf.get("limits") or {})
+
+    # ---- the teammates' limits
+    def limits_of(self, who):
+        """The limits of a teammate: [limits] with [limits NAME] over it.  The kit's own key has none."""
+        if who == "kit":
+            return {}
+        lim = dict(self.limits.get("*") or {})
+        lim.update(self.limits.get(who) or {})
+        return lim
+
+    def hour_of(self, who):
+        """[(time, read, answered)] of the last hour."""
+        now = time.time()
+        with self.ulock:
+            d = self.usage.get(who)
+            while d and d[0][0] < now - 3600:
+                d.popleft()
+            return list(d or [])
+
+    def over(self, who, lim):
+        """None, or (prefill or decode, used in the last hour, the limit, seconds until it is under the limit again)."""
+        items, now = self.hour_of(who), time.time()
+        for key, i, word in (("prefill_per_hour", 1, "prefill"), ("decode_per_hour", 2, "decode")):
+            cap = lim.get(key)
+            used = sum(x[i] for x in items)
+            if cap and used >= cap:
+                left, wait = used, 60
+                for x in items:
+                    left -= x[i]
+                    if left < cap:
+                        wait = int(x[0] + 3600 - now) + 1
+                        break
+                return word, used, cap, max(1, wait)
+        return None
+
+    def spend(self, who, read, out):
+        with self.ulock:
+            self.usage.setdefault(who, collections.deque()).append((time.time(), int(read), int(out)))
+            self.usage_dirty = True
+
+    def enter(self, who, at_once, client, limit_s=600.0):
+        """Wait until the teammate has fewer than at_once requests running, then count this one.  True: it may go;
+        False: it waited limit_s; None: the app left while it waited."""
+        end = time.time() + limit_s
+        with self.turn:
+            self.waiting_by[who] = self.waiting_by.get(who, 0) + 1
+        try:
+            while True:
+                with self.turn:
+                    if not at_once or self.running_by.get(who, 0) < at_once:
+                        self.running_by[who] = self.running_by.get(who, 0) + 1
+                        return True
+                    self.turn.wait(1.0)
+                if time.time() > end:
+                    return False
+                r, _, _ = select.select([client], [], [], 0)
+                if r and client_gone(client):
+                    return None
+        finally:
+            with self.turn:
+                self.waiting_by[who] -= 1
+
+    def leave(self, who):
+        with self.turn:
+            self.running_by[who] = max(0, self.running_by.get(who, 0) - 1)
+            self.turn.notify_all()
+
+    def refused(self, who):
+        with self.ulock:
+            self.refused_by[who] = self.refused_by.get(who, 0) + 1
+
+    def users(self):
+        """Each teammate: running, waiting, the last hour, the limits."""
+        names = set(self.keys) | set(self.usage) | set(self.running_by) | set(self.limits) - {"*"}
+        if not self.keys:
+            names.add("anyone")
+        out = {}
+        for n in sorted(names - {"kit", "*"}):
+            items = self.hour_of(n)
+            with self.ulock:
+                run_, wait_, ref = self.running_by.get(n, 0), self.waiting_by.get(n, 0), self.refused_by.get(n, 0)
+            out[n] = {"running": run_, "waiting": wait_, "refused": ref, "requests_hour": len(items),
+                      "read_hour": sum(x[1] for x in items), "out_hour": sum(x[2] for x in items), "limits": self.limits_of(n)}
+        return out
+
+    def load_usage(self):
+        d = read_json(share_dir("usage.json"), {}) or {}
+        now = time.time()
+        with self.ulock:
+            for who, items in d.items() if isinstance(d, dict) else []:
+                q = collections.deque(tuple(x) for x in items if isinstance(x, list) and len(x) == 3 and x[0] > now - 3600)
+                if q:
+                    self.usage[who] = q
+
+    def save_usage(self):
+        with self.ulock:
+            if not self.usage_dirty:
+                return
+            self.usage_dirty = False
+            d = dict((w, [list(x) for x in q]) for w, q in self.usage.items() if q)
+        try:
+            write_json(share_dir("usage.json"), d)
+        except OSError:
+            pass
+
+    def learn_bpt(self, nbytes, prompt):
+        if prompt >= 2000 and nbytes > 0:
+            self.bpt = min(6.0, max(2.0, 0.8 * self.bpt + 0.2 * nbytes / float(prompt)))
 
     # ---- asking the servers how they are
     def watch(self, s):
@@ -948,7 +1099,7 @@ class Share(object):
                 return None, 0
             fits = [s for s in live if not s.ctx or s.ctx >= tokens]
             live = fits or sorted(live, key=lambda s: -s.ctx)[:1]
-            held = dict((s.bit, got.get(s.bit, 0) / BYTES_PER_TOKEN) for s in live)
+            held = dict((s.bit, got.get(s.bit, 0) / self.bpt) for s in live)
             s = min(live, key=lambda s: (self.cost(s, tokens, held[s.bit]), s.running(), -s.speeds()[1], s.routed))
             s.inflight += 1
             s.routed += 1
@@ -995,7 +1146,8 @@ class Share(object):
             servers = [s.view() for s in self.servers]
         return {"pid": os.getpid(), "started": int(self.started), "model": self.model, "context": self.context_now(),
                 "servers": servers, "teammates": sorted(self.keys), "open": not self.keys, "remembered": self.index.size(),
-                "totals": dict(self.totals), "recent": list(self.recent)[::-1], "time": int(time.time())}
+                "totals": dict(self.totals), "recent": list(self.recent)[::-1], "time": int(time.time()),
+                "users": self.users(), "bytes_per_token": round(self.bpt, 2)}
 
     def keep_up(self, port, host):
         """Every 2 s: write the status for ./kit share status and the page, and take a changed config."""
@@ -1012,6 +1164,7 @@ class Share(object):
                 pass
             except Stop as e:               # edited by hand and it does not read: keep the last config that did
                 log("the changed config does not read, the router keeps the last one: %s" % e)
+            self.save_usage()
             st = self.status()
             st.update({"port": port, "host": host})
             try:
@@ -1038,6 +1191,7 @@ def learn_timings(s, tail):
         s.prefill = ewma(s.prefill, got["prompt_per_second"])
     if got.get("predicted_n", 0) >= 32 and got.get("predicted_per_second", 0) > 0:
         s.decode = ewma(s.decode, got["predicted_per_second"])
+    return got
 
 
 def ewma(old, new):
@@ -1136,12 +1290,33 @@ def read_chunked(sock, buf):
             raise Refuse(413, "the request is larger than %d MB" % (BODY_MAX >> 20))
 
 
-def answer(sock, code, obj):
+def answer(sock, code, obj, extra=""):
     body = json.dumps(obj).encode()
     reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 405: "Method Not Allowed",
-              413: "Payload Too Large", 431: "Request Header Fields Too Large", 503: "Service Unavailable"}.get(code, "Error")
-    sock.sendall(("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
-                  % (code, reason, len(body))).encode() + body)
+              413: "Payload Too Large", 429: "Too Many Requests", 431: "Request Header Fields Too Large",
+              503: "Service Unavailable"}.get(code, "Error")
+    sock.sendall(("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n%sConnection: close\r\n\r\n"
+                  % (code, reason, len(body), extra)).encode() + body)
+
+
+OUT_FIELDS = {"/v1/chat/completions": ("max_completion_tokens", "max_tokens"), "/v1/messages": ("max_tokens",),
+              "/v1/responses": ("max_output_tokens",), "/v1/completions": ("max_tokens",), "/completion": ("n_predict", "max_tokens")}
+
+
+def clamp_output(path, req, cap):
+    """Lower the answer's length of a request to cap: its own limit when that is larger, or set when it has none.
+    True when the request changed."""
+    keys = OUT_FIELDS.get(path)
+    if not keys or not isinstance(req, dict):
+        return False
+    have = [k for k in keys if isinstance(req.get(k), int) and not isinstance(req.get(k), bool) and req[k] > 0]
+    changed = False
+    for k in have:
+        if req[k] > cap:
+            req[k], changed = cap, True
+    if not have:
+        req[keys[-1] if path == "/v1/chat/completions" else keys[0]], changed = cap, True
+    return changed
 
 
 def error(code, text, kind="invalid_request_error"):
@@ -1204,17 +1379,72 @@ class Handler(socketserver.BaseRequestHandler):
 
     def forward(self, share, who, path, target, headers, body):
         sock = self.request
+        gen = path in GEN
+        lim = share.limits_of(who) if gen else {}
         req = None
-        if body[:1] == b"{" and (path in ROUTED or any(x.name_to_send() for x in share.servers)):
+        if body[:1] == b"{" and (path in ROUTED or lim or any(x.name_to_send() for x in share.servers)):
             try:
                 req = json.loads(body.decode("utf-8"))
             except ValueError:
                 req = None
         chain = chain_of(path, req) if req is not None else []
-        tokens = (chain[-1][1] if chain else len(body)) / BYTES_PER_TOKEN
-        gen = path in GEN
+        nbytes = chain[-1][1] if chain else len(body)
+        tokens = nbytes / share.bpt
         t0 = time.time()
         row = {"time": int(t0), "who": who, "path": path, "tokens": int(tokens), "server": "", "status": 0, "tried": []}
+
+        def refuse(code, obj, how, extra=""):
+            share.refused(who)
+            row.update({"status": code, "end": how, "took": round(time.time() - t0, 2)})
+            with share.lock:
+                share.totals["requests"] += 1
+                share.recent.append(row)
+            log("%s %s refused %d: %s" % (who, path, code, how))
+            try:
+                answer(sock, code, obj, extra)
+            except OSError:
+                pass
+        hit = share.over(who, lim) if lim else None
+        if hit:
+            word, used, cap, wait = hit
+            return refuse(429, {"error": {"type": "rate_limit_error", "message": "%s used %d %s tokens in the last hour; the "
+                                          "limit is %d (%s_per_hour in the router's config). Again in %d s." % (
+                                              who, used, word, cap, word, wait)}},
+                          "limit: %s_per_hour" % word, "Retry-After: %d\r\n" % wait)
+        if lim.get("max_prompt") and tokens > lim["max_prompt"]:
+            return refuse(400, {"error": {"type": "invalid_request_error", "code": "context_length_exceeded",
+                                          "message": "request exceeds the context window: this prompt has about %d tokens, and %s "
+                                          "may send %d (max_prompt in the router's config). This model's maximum context length "
+                                          "is %d tokens." % (tokens, who, lim["max_prompt"], lim["max_prompt"])}}, "limit: max_prompt")
+        changed = bool(lim.get("max_output")) and clamp_output(path, req, lim["max_output"])
+        go = share.enter(who, lim.get("at_once") or 0, sock)
+        if go is None:
+            row.update({"status": 0, "end": "left while it waited", "took": round(time.time() - t0, 2)})
+            with share.lock:
+                share.recent.append(row)
+            return
+        if go is False:
+            return refuse(429, {"error": {"type": "rate_limit_error", "message": "%s has %d requests running (at_once in the "
+                                          "router's config), and this one waited 10 minutes for one of them to end." % (
+                                              who, lim.get("at_once"))}}, "limit: at_once", "Retry-After: 30\r\n")
+        if time.time() - t0 > 1:
+            row["waited"] = round(time.time() - t0, 1)
+        try:
+            self.route(share, who, path, target, headers, body, req, chain, tokens, changed, row, t0)
+        finally:
+            share.leave(who)
+        if 200 <= row["status"] < 300 and gen:
+            prompt, cached = row.get("prompt"), row.get("cached") or 0
+            read = row.get("read")                          # timings.prompt_n, else the usage, else the router's estimate
+            if read is None:
+                read = max(0, prompt - cached) if prompt is not None else max(0, tokens - row.get("held", 0))
+            share.spend(who, read, row.get("out") or 0)
+            if prompt and chain and b";base64," not in body:
+                share.learn_bpt(nbytes, prompt)
+
+    def route(self, share, who, path, target, headers, body, req, chain, tokens, changed, row, t0):
+        sock = self.request
+        gen = path in GEN
         skip, bigger = [], 0
         for _ in range(TRIES):
             s, held = share.choose(chain if path in ROUTED else [], tokens, skip, bigger)
@@ -1223,7 +1453,7 @@ class Handler(socketserver.BaseRequestHandler):
             row.update({"server": s.name, "held": int(held)})
             row["tried"].append(s.name)
             ok = False
-            send = body
+            send = json.dumps(req, ensure_ascii=False).encode("utf-8") if changed else body
             want = s.name_to_send()
             if want and isinstance(req, dict) and req.get("model") != want:
                 send = json.dumps(dict(req, model=want), ensure_ascii=False).encode("utf-8")   # the name it wants
@@ -1343,7 +1573,9 @@ class Handler(socketserver.BaseRequestHandler):
                 if client in r and client_gone(client):
                     return "client left"
             row.update(usage_of(bytes(tail[-16384:])))
-            learn_timings(s, bytes(tail[-16384:]))
+            got = learn_timings(s, bytes(tail[-16384:]))
+            if got.get("prompt_n") is not None:
+                row["read"] = int(got["prompt_n"])          # what it read: the cached part is not in it
             return "done"
         except OSError:
             return "broken" if sent[0] else "retry"
@@ -1434,6 +1666,7 @@ def address_of(info, conf, host=None):
 def run_router(conf):
     host, port = conf.get("host") or "0.0.0.0", int(conf.get("port") or 8100)
     share = Share(conf)
+    share.load_usage()                          # the last hour of each teammate, from before a restart
     try:
         srv = Router((host, port), Handler)
     except OSError as e:
@@ -1540,13 +1773,38 @@ def show(conf, info, st):
                 r["took"], ", %s out" % r["out"] if r.get("out") is not None else ""))
 
 
+def limits_in(conf, who):
+    lim = dict((conf.get("limits") or {}).get("*") or {})
+    lim.update((conf.get("limits") or {}).get(who) or {})
+    return lim
+
+
+def limit_text(lim):
+    parts = []
+    if lim.get("at_once"):
+        parts.append("%d at once" % lim["at_once"])
+    if lim.get("max_prompt"):
+        parts.append("prompts up to %d tokens" % lim["max_prompt"])
+    if lim.get("max_output"):
+        parts.append("answers up to %d" % lim["max_output"])
+    if lim.get("prefill_per_hour"):
+        parts.append("%d read an hour" % lim["prefill_per_hour"])
+    if lim.get("decode_per_hour"):
+        parts.append("%d answered an hour" % lim["decode_per_hour"])
+    return ", ".join(parts) or "no limits"
+
+
 def pi_config(conf, st, name, address):
     keys = conf.get("keys") or {}
     if keys and name not in keys:
         raise Stop("no teammate %r. Teammates: %s (./kit share key add %s)" % (name, ", ".join(sorted(keys)), name))
     ctx = (st or {}).get("context") or int(conf.get("context") or 131072)
+    lim = limits_in(conf, name or "anyone")
+    if lim.get("max_prompt"):
+        ctx = min(ctx, lim["max_prompt"])                    # Pi compacts before the router would refuse
     pics = bool(st and st.get("servers") and all(s.get("pictures") for s in st["servers"] if s.get("alive")))
-    caps = [s.get("cap") for s in (st or {}).get("servers") or [] if s.get("cap")]
+    caps = [s.get("cap") for s in (st or {}).get("servers") or [] if s.get("cap")] + \
+        ([lim["max_output"]] if lim.get("max_output") else [])
     return {"providers": {"hdx": {
         "baseUrl": address, "api": "openai-completions", "apiKey": keys.get(name, "none"),
         "compat": {"supportsDeveloperRole": False, "supportsStore": False, "maxTokensField": "max_tokens",
@@ -1630,6 +1888,10 @@ def main(argv):
     p.add_argument("--address", help="this machine's address as the teammates reach it (default: its host name)")
     sub.add_parser("log")
     sub.add_parser("config", help="print the config file (keys masked)")
+    lm = sub.add_parser("limit", help="limits per teammate: ./kit share limit NAME|all --at-once 2 --decode-per-hour 200000")
+    lm.add_argument("name", nargs="?", default="", help="a teammate, or all (the [limits] for everyone); none: list them")
+    for k in LIMIT_KEYS:
+        lm.add_argument("--" + k.replace("_", "-"), dest=k, type=int, metavar="N", help="0: no limit")
     md = sub.add_parser("mode", help="modes: which instances run here; ./kit share mode NAME switches to one")
     md.add_argument("verb", nargs="?", default="list", metavar="MODE|add|remove|list", help="a mode to switch to, or add, remove, list")
     md.add_argument("name", nargs="?", help="the mode, after add or remove")
@@ -1691,10 +1953,61 @@ def main(argv):
             show_modes(read_conf())
             return 0
         return switch(conf, a.verb, wait=not a.no_wait, stop_others=a.stop_others, mock=a.mock, dry=a.plan)
+    if what == "limit":
+        conf = read_conf()
+        info, stt = status_now(conf)
+        users = (stt or {}).get("users") or {}
+        if a.name:
+            who = "*" if a.name in ("all", "everyone", "*") else a.name
+            if who != "*" and who not in conf["keys"]:
+                raise Stop("no teammate %r. Teammates: %s; all sets the limits of everyone" % (a.name, ", ".join(sorted(conf["keys"])) or "none"))
+            given = [(k, getattr(a, k)) for k in LIMIT_KEYS if getattr(a, k) is not None]
+            if given:
+                for k, v in given:
+                    if not 0 <= v <= LIMIT_MAX[k]:
+                        raise Stop("--%s: a number from 0 (no limit) to %d" % (k.replace("_", "-"), LIMIT_MAX[k]))
+                sec = "limits" if who == "*" else "limits " + who
+                before = dict(conf["limits"].get(who) or {})
+                now = dict(before)
+                now.update((k, v) for k, v in given)
+                if any(now.values()):
+                    edit_conf(sec, [(k, str(v) if v else None) for k, v in given])
+                else:
+                    drop_section(sec)
+                conf = read_conf()
+                say("limits of %s now: %s%s" % ("everyone" if who == "*" else who, limit_text(limits_in(conf, who if who != "*" else "")),
+                                                ". A running router takes them within 2 s." if info else ""))
+                was = dict(given)
+                if any((was[k] or 0) != ((before.get(k)) or 0) for k in ("max_prompt", "max_output") if k in was):
+                    say("  the Pi config gets max_prompt and max_output: give %s a new one (./kit share pi %s)"
+                        % ("each teammate" if who == "*" else who, who if who != "*" else "NAME"))
+                return 0
+        say("limits, in %s:" % conf_path())
+        say("  %-12s %s" % ("everyone", limit_text(conf["limits"].get("*") or {})))
+        for n in sorted(conf["keys"]) or ["anyone"]:
+            u = users.get(n) or {}
+            say("  %-12s %s%s" % (n, limit_text(limits_in(conf, n)),
+                                  "   now: %d running, %d waiting; last hour: %d requests, %d read, %d answered, %d refused" % (
+                                      u["running"], u["waiting"], u["requests_hour"], u["read_hour"], u["out_hour"], u["refused"]) if u else ""))
+        if not info:
+            say("  (the router does not run: no figures of the last hour)")
+        return 0
     if what == "config":
         read_conf()
         say("# %s  (keys masked here; the file has them)" % conf_path())
         say(masked_text())
+        return 0
+    if what == "stop":                  # needs no config: a file broken by hand must not keep the router running
+        info = running()
+        if not info:
+            say("no router of the kit runs here")
+            return 0
+        os.kill(info["pid"], signal.SIGTERM)
+        for _ in range(40):
+            if not alive(info["pid"]):
+                break
+            time.sleep(0.25)
+        say("stopped the router (process %d). The servers behind it keep running." % info["pid"])
         return 0
 
     conf = read_conf()
@@ -1778,6 +2091,7 @@ def main(argv):
         if a.how == "remove":
             if a.name not in keys:
                 raise Stop("no teammate %r" % a.name)
+            drop_section("limits " + a.name)
             edit_conf("teammates", [(a.name, None)])
             say("%s's key is removed%s" % (a.name, "; with no key left, anyone on the network may use the router" if len(keys) == 1 else ""))
             return 0
@@ -1810,17 +2124,6 @@ def main(argv):
                 break
         tail = open(share_dir("share.log"), "rb").read()[-600:].decode("utf-8", "replace").strip().splitlines()[-3:]
         raise Stop("the router did not start:\n  " + "\n  ".join(tail))
-    if what == "stop":
-        if not info:
-            say("no router of the kit runs here")
-            return 0
-        os.kill(info["pid"], signal.SIGTERM)
-        for _ in range(40):
-            if not alive(info["pid"]):
-                break
-            time.sleep(0.25)
-        say("stopped the router (process %d). The servers behind it keep running." % info["pid"])
-        return 0
     if what == "status":
         if a.json:
             say(json.dumps(stt or {"running": False}, indent=1))

@@ -35,7 +35,7 @@ browser remembers it, and the address bar no longer shows it.
 | Overview | See the machine, the release, the images, the cards' memory, what runs. Check the machine (`./kit doctor`). |
 | Serve | Start, stop, plan, read the logs of and delete an instance. Write a new config from a recipe: one engine, or a router of several engines behind one port. Give the configs that exist the recipe's present switches. |
 | Tune | See and change the engine settings of an instance, test its speed, try other settings without touching the config, compare the results, see the speed of your programs' last requests ([TUNE.md](TUNE.md)). |
-| Share | One model name for your team in front of several servers: the modes of this machine (which instances run; one button switches), the servers and their state, the teammates' keys and their Pi config, the last requests and which server took them ([SHARE.md](SHARE.md)). |
+| Share | One model name for your team in front of several servers: the modes of this machine (which instances run; one button switches), the servers and their state, the teammates' keys, limits and Pi config, the last requests and which server took them ([SHARE.md](SHARE.md)). |
 | Models | Check a recipe's files, see the steps, prepare. |
 | Build | Apply the patches, move to a new Strata release, build or load the images, compile the engines, see the releases. |
 | Sync | Make a sync file and download it; upload a file from the other machine and apply it. |

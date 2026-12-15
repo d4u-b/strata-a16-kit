@@ -269,6 +269,55 @@ are busy, the time grows by one more answer. The fastest one wins.
   goes to the next one. The router asks every server how it is every 2 seconds.
 - An app that closes its connection ends the request on the server too.
 
+**Several requests at once.** The router does not queue requests itself (unless a teammate has an `at_once` limit,
+below). Each request gets its own thread, and it is sent to a server at once. A Strata instance with `parallel 3`
+runs 3 at the same time, and so does a llama-server with `--parallel 3`. So server1 and server2 run 6 at the same
+time. A 7th request goes to the server that will be done first, counting one more answer for a full one. It waits
+there, in that server's own queue, for a free slot. The router chooses again for each request; it does not move a
+request once it is sent.
+
+## Limits per teammate
+
+Optional. With no `[limits]` in the file, there are none. A `[limits]` section is for every teammate; a
+`[limits NAME]` section is for one of them and goes over the `[limits]` one.
+
+```ini
+[limits]
+at_once = 2
+
+[limits alice]
+at_once = 3
+decode_per_hour = 200000
+```
+
+| Limit | What it does |
+|---|---|
+| `at_once` | requests of one teammate at the same time. More wait in the router for one of theirs to end, 10 minutes at most, then get 429. Others do not wait for them. |
+| `max_prompt` | tokens of one prompt, as the router estimates them. A longer one is refused with "request exceeds the context window", as a server would refuse it. Their Pi config gets it as its `contextWindow`, so Pi compacts before. |
+| `max_output` | tokens of one answer, the thinking included. A request that asks for more, or for no limit, is sent with this one. Their Pi config gets it as `maxTokens`. |
+| `prefill_per_hour` | prompt tokens the servers read for them in the last hour. What a server had cached is not counted: the next turn of a long conversation costs only its new part. |
+| `decode_per_hour` | answer tokens in the last hour. |
+
+The two hourly limits are checked before each request. A request that starts under the limit runs to its end, so
+the count can go a little over. After that, the router answers 429 with `Retry-After`: the seconds until enough of
+the hour has passed. The count is the servers' own, from the usage in each answer. It is kept in `usage.json` beside
+the router's log, so a restart of the router does not reset it.
+
+```sh
+./kit share limit alice --at-once 3 --decode-per-hour 200000
+./kit share limit all --at-once 2          # the [limits] for everyone
+./kit share limit alice --at-once 0        # 0: no limit
+./kit share limit                          # the limits and each teammate's last hour
+```
+
+A running router takes them within 2 seconds. After a change of `max_prompt` or `max_output`, give the teammate a
+new Pi config. The kit's own key (`./kit share check`) has no limits. On the page, the Teammates card shows each
+teammate's limits, their requests now and their last hour; **Limits** sets them.
+
+What the limits are not: a share of the servers' speed. A teammate's request runs at the speed of the server and its
+other requests. A limit says how much and how many, not how fast. To keep one teammate from filling all the slots,
+use `at_once`.
+
 ## Keys
 
 Each teammate gets their own key (`./kit share key add <name>`). The router shows who sent each request.
@@ -300,6 +349,7 @@ and skip the router. To stop that, set `"host": "127.0.0.1"` in the instance's c
 | `./kit share status [--json]` | the servers, their state, the last requests |
 | `./kit share check [--as NAME]` | one short request through the router |
 | `./kit share pi NAME [--address HOST]` | the teammate's Pi config |
+| `./kit share limit [NAME\|all] [--at-once N] [--max-prompt N] [--max-output N] [--prefill-per-hour N] [--decode-per-hour N]` | limits per teammate; no NAME lists them with each one's last hour |
 | `./kit share log` | the end of the router's log |
 
 A running router takes a changed config (servers, keys) within 2 seconds, from the commands or from your editor.
@@ -342,6 +392,12 @@ Everything here ran on the laptop, not on the A16 or A2 cards. The details are i
   For a model that was not loaded, it worked out the context from the command line and never made it load from its
   polls. It sent new conversations to the other server meanwhile, and saw a load and an unload as restarts. A
   `model =` it does not have was shown as down with the names it has.
+- Limits, against a stand-in with 3 slots: with `at_once = 2`, alice's 3rd and 4th requests reached the server when
+  her first ones ended, while bob's went at once. `max_output` lowered `max_tokens` and `max_completion_tokens` and
+  set one when the request had none. `max_prompt` refused a longer prompt the way a server does, and the Pi config
+  took both. `decode_per_hour = 100` let 30 + 40 + 40 through and then answered 429 with Retry-After. The cached part
+  of a conversation's next turn was not counted in `prefill_per_hour`. The count stayed through a restart of the
+  router. The kit's own key had no limits. On the page, the Limits form wrote the file and the table showed them.
 - The config file: the commands kept notes written by hand, a file with a mistake was named with its line while the
   router kept the last good one, `./kit share config` masked every key, and the old `share.json` moved into
   `share.conf`.
