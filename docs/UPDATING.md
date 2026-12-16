@@ -111,11 +111,15 @@ Nobody else may send requests to this machine during a round. `./kit sync make` 
 laptop. Only then:
 
 ```sh
-vi <data>/configs/<instance>.kit.json      # "release": "<new release>"
-./kit serve start <instance>
+./kit serve release <new release> --all          # or name the instances; nothing restarts
+./kit serve start <instance> --replace           # each one that runs now
 ```
 
-Going back is the same edit with the old release name. Old releases stay in `out/releases` until you delete them.
+On the page: **Build**, the Releases card, "Use for every instance" on the new release; then **Serve**, Start
+with "Replace" ticked for each one that runs. One instance alone: its Start options, choose the release, "Use this
+release from now on". The release chosen there without that button counts for one start only.
+
+Going back is the same with the old release name. Old releases stay in `out/releases` until you delete them.
 
 ## The build number
 

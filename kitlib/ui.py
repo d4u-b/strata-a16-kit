@@ -506,6 +506,12 @@ def action(name, p):
             (["--restart", restart] if restart else []) + (["--gpus", cards] if cards else []) + sizes(p), "serve:" + inst
     if name == "serve.status":
         return "What runs", ["serve", "status"], None
+    if name == "serve.release":
+        rel = word(p, "release")
+        if p.get("all"):
+            return "Release %s for every instance" % rel, ["serve", "release", rel, "--all"], None
+        inst = word(p, "instance")
+        return "Release %s for %s" % (rel, inst), ["serve", "release", rel, inst], None
     if name.startswith("share."):
         return share_action(name, p)
     if name == "sync.status":

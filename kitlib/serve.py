@@ -481,6 +481,38 @@ def logs(name, lines=40):
     return 0
 
 
+def set_release(rel, names, every=False):
+    """The release each instance starts on from now on, in its <instance>.kit.json.  Nothing is restarted."""
+    names = instances() if every else list(names)
+    if not names:
+        raise Stop("name the instances, or --all for every one (./kit serve status shows them)")
+    plan = []
+    for n in names:
+        cfg, kit = instance(n)
+        rdir = build.need_release(rel, kit.get("geometry"))           # (all checked before anything is written)
+        exe = str(cfg.get("exe", ""))
+        if exe.startswith("/release/") and not os.path.exists(os.path.join(rdir, exe[len("/release/"):])):
+            raise Stop("%s runs %s, which release %s does not have. Nothing was changed." % (n, exe, rel))
+        plan.append((n, kit))
+    olds = set()
+    for n, kit in plan:
+        old = kit.get("release") or ""
+        if old == rel:
+            say("%s: release %s already" % (n, rel))
+            continue
+        olds.add(old or release_name())
+        kit["release"] = rel
+        write_json(config_path(n)[:-5] + ".kit.json", kit)
+        say("%s: release %s -> %s, from its next start" % (n, old or "(none: the kit's current)", rel))
+    for n, _kit in plan:
+        have = container(n)
+        if have and have["ours"] and have["status"] == "running" and have["release"] != rel:
+            say("  %s runs %s now. To move it: ./kit serve start %s --replace" % (n, have["release"], n))
+    if olds:
+        say("Going back: ./kit serve release %s %s" % (olds.pop() if len(olds) == 1 else "<the old release>", "--all" if every else " ".join(names)))
+    return 0
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="kit serve")
     sub = ap.add_subparsers(dest="what")
@@ -510,7 +542,15 @@ def main(argv):
     pl = sub.add_parser("plan")
     pl.add_argument("instance")
     pl.add_argument("--release")
+    rl = sub.add_parser("release", help="the release instances start on from now on (written into their config; nothing restarts)")
+    rl.add_argument("release")
+    rl.add_argument("instances", nargs="*")
+    rl.add_argument("--all", action="store_true", help="every instance of this machine")
     a = ap.parse_args(argv)
+    if a.what == "release":
+        if a.all and a.instances:
+            raise Stop("either instance names or --all")
+        return set_release(a.release, a.instances, a.all)
     if a.what == "plan":
         return plan(a.instance, a.release)
     if a.what == "start":

@@ -914,6 +914,19 @@
    ]
   },
   {
+   "id": "dense_arena",
+   "group": "memory",
+   "name": "Dense matrices in one slab",
+   "where": {
+    "env": "STRATA_NATIVE_DENSE_ARENA"
+   },
+   "type": "switch",
+   "what": "Each card keeps its dense matrices in one block of memory, not in many small ones. Strata 0.2.32 and later; 0.2.30 ignores it.",
+   "default": "off",
+   "verdict": "in use",
+   "a16": "Round 15, 4 cards, Strata 0.2.32: 88 to 142 MiB less on each card, the same speed and text. In every variant of the recipe since 2026-12-16, at the server's owner's choice; with 1, 2 and 3 cards it was not measured."
+  },
+  {
    "id": "prompt_cache",
    "group": "memory",
    "name": "Saved points in each conversation",

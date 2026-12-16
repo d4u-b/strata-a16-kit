@@ -105,6 +105,7 @@ from the server to the laptop.
                                   for a router; --gpus auto|1,2,3  --context 128k  --parallel 3)
 ./kit model switches <instance>|--all [--dry-run]   configs that exist already take the recipe's present switches
 ./kit serve plan|start|stop|logs|delete <instance>      ./kit serve status
+./kit serve release <release> <instance>...|--all   the release they start on from now on (nothing restarts)
 ./kit tune <instance> [name=value ...] | --list     see and change the engine settings (docs/TUNE.md)
 ./kit speed <instance> [--try 'name=value ...']     test the speed, as it is or with other settings
 ./kit round <instance> [--name N] [--releases OLD,NEW] [--pause] -- <harness arguments>

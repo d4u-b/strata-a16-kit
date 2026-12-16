@@ -417,6 +417,11 @@
           h('details', null, h('summary', null, 'Start options'),
             h('div', { class: 'form' },
               field('Release', h('select', { name: 's-release-' + n }, h('option', { value: '' }, "the config's (" + (i.release || 'current') + ')'), rels.map((r) => h('option', { value: r }, r)))),
+              h('div', { class: 'row' }, button('Use this release from now on', () => {
+                const r = val('s-release-' + n);
+                if (!r) { fail(new Error('Choose a release in the list first.')); return; }
+                go('serve.release', { instance: n, release: r }, ['Start ' + n + ' on ' + r + ' from now on?', 'It is written into its config. Nothing restarts: if it runs, it moves at its next start (Start, with "Replace" ticked).', 'Write it']);
+              })),
               field('If it ends by itself', h('select', { name: 's-restart-' + n }, h('option', { value: '' }, 'leave it stopped'),
                 h('option', { value: 'on-failure:3' }, 'start again after a failure, 3 times'), h('option', { value: 'unless-stopped' }, 'always start again'))),
               h('div', { class: 'full' }, check('s-mock-' + n, 'Mock engine: no cards, no model. Tries the config and the server only.')),
@@ -589,9 +594,19 @@
     // releases
     const rel = S.releases;
     out.push(card('Releases', 'built here', err(rel) ? errNote(err(rel)) : !rel.rows.length ? h('p', { class: 'note' }, 'No release is built here yet.')
-      : table(['Release', 'Built', 'Engines', 'Patches', ''], rel.rows.map((r) => h('tr', null, h('td', null, h('strong', null, r.name), r.current ? h('span', { class: 'muted' }, '  current') : null),
-        h('td', { class: 'num' }, (r.built || '').replace('T', ' ').replace('Z', '')), h('td', null, r.engines.join(', ')), h('td', { class: 'muted' }, r.patches.join(', ')),
-        h('td', null, button('Details', () => go('release.show', { name: r.name }), 'small')))))));
+      : table(['Release', 'Built', 'Engines', 'Patches', 'Instances on it', ''], rel.rows.map((r) => {
+        const on = list(L.instances).filter((i) => i.release === r.name).map((i) => i.name);
+        const others = list(L.instances).filter((i) => i.release !== r.name).map((i) => i.name);
+        const useAll = button('Use for every instance', () => go('serve.release', { release: r.name, all: true }, ['Start every instance on ' + r.name + ' from now on?',
+          'It is written into the configs of ' + others.join(', ') + '. Nothing restarts: an instance that runs moves at its next start (Serve: Start, with "Replace" ticked). ' +
+          'Going back is the same button on the old release.', 'Write it']), 'small');
+        useAll.disabled = !others.length;
+        useAll.title = others.length ? '' : 'Every instance is on it already.';
+        return h('tr', null, h('td', null, h('strong', null, r.name), r.current ? h('span', { class: 'muted' }, '  current') : null),
+          h('td', { class: 'num' }, (r.built || '').replace('T', ' ').replace('Z', '')), h('td', null, r.engines.join(', ')), h('td', { class: 'muted' }, r.patches.join(', ')),
+          h('td', null, on.join(', ') || h('span', { class: 'muted' }, 'none')),
+          h('td', null, h('div', { class: 'row' }, button('Details', () => go('release.show', { name: r.name }), 'small'), useAll)));
+      }))));
     return out;
   }
 

@@ -97,7 +97,7 @@
    "python": "from strata_control import qwen4_family as Q; Q.write_uniform_profile(OUTPUT)"
   }
  ],
- "config_note": "Round 14's fastest setting on 4x A16 (m_fast), with layers 11/11/11/7 and the direct hand-over (STRATA_P2P_HANDOFF), which the server's owner found faster on 2026-12-15. Every A16 switch is opt-in in the engine; take a line out of env and that part runs as upstream does. Never set STRATA_VHEAD_BITPLANE=1 here (wrong text, round 9).",
+ "config_note": "Round 14's fastest setting on 4x A16 (m_fast), with layers 11/11/11/7 and the direct hand-over (STRATA_P2P_HANDOFF), which the server's owner found faster on 2026-12-15, and the dense arena (STRATA_NATIVE_DENSE_ARENA, Strata 0.2.32: round 15, 88 to 142 MiB less on each card at the same speed and text; 0.2.30 ignores it), at the owner's choice on 2026-12-16. Every A16 switch is opt-in in the engine; take a line out of env and that part runs as upstream does. Never set STRATA_VHEAD_BITPLANE=1 here (wrong text, round 9).",
  "config": {
   "exe": "{engine}/strata",
   "args": [
@@ -166,7 +166,8 @@
    "STRATA_MOE_SPLIT": "1",
    "STRATA_MOE_SPLIT_BATCH": "0",
    "STRATA_COMMIT_OVERLAP": "1",
-   "STRATA_P2P_HANDOFF": "1"
+   "STRATA_P2P_HANDOFF": "1",
+   "STRATA_NATIVE_DENSE_ARENA": "1"
   },
   "parallel": 4,
   "vram_reserve_mib": 512,
@@ -214,7 +215,8 @@
     "STRATA_GU_NT512": "0",
     "STRATA_MOE_SPLIT": "1",
     "STRATA_MOE_SPLIT_BATCH": "0",
-    "STRATA_COMMIT_OVERLAP": "1"
+    "STRATA_COMMIT_OVERLAP": "1",
+    "STRATA_NATIVE_DENSE_ARENA": "1"
    }
   },
   "2gpu": {
@@ -241,7 +243,8 @@
     "STRATA_GU_NT512": "0",
     "STRATA_MOE_SPLIT": "1",
     "STRATA_MOE_SPLIT_BATCH": "0",
-    "STRATA_COMMIT_OVERLAP": "1"
+    "STRATA_COMMIT_OVERLAP": "1",
+    "STRATA_NATIVE_DENSE_ARENA": "1"
    }
   },
   "1gpu": {
@@ -269,7 +272,8 @@
     "STRATA_PIPED_LOOKUP": "1",
     "STRATA_QSA_SPLIT_ATTN": "1",
     "STRATA_TOPK_SPLIT": "1",
-    "STRATA_GU_NT512": "1"
+    "STRATA_GU_NT512": "1",
+    "STRATA_NATIVE_DENSE_ARENA": "1"
    }
   }
  },
