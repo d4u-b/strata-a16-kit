@@ -119,10 +119,10 @@ index bb3c26246..29db263a3 100644
  ## Two models on two cards
  
 diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
-index f18499223..47672a485 100644
+index 34d11dcd1..554d9c000 100644
 --- a/docs/SETTINGS.md
 +++ b/docs/SETTINGS.md
-@@ -57,6 +57,7 @@ Off unless you set them. The last column says where each one is described.
+@@ -59,6 +59,7 @@ Off unless you set them. The last column says where each one is described.
  | `STRATA_CKPT_VRAM_SLOTS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
  | `STRATA_COLD_OVERLAP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.0.md](release-notes-0.2.0.md) |
  | `STRATA_COLD_TRACE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
@@ -130,28 +130,28 @@ index f18499223..47672a485 100644
  | `STRATA_COPY_ENGINE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
  | `STRATA_COPY_HIP_PRIO` | number | NVIDIA and AMD | - |
  | `STRATA_CUDA_PEER_P2P` | number | NVIDIA and AMD | - |
-@@ -360,6 +361,9 @@ Off unless you set them. The last column says where each one is described.
+@@ -385,6 +386,9 @@ Off unless you set them. The last column says where each one is described.
  | `STRATA_MMVQ_KREG` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
  | `STRATA_MMVQ_WIDE_32` | number | Intel Arc | [INTEL.md](INTEL.md) |
  | `STRATA_MOE_SH9` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 +| `STRATA_MOE_SPLIT` | on / off | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
 +| `STRATA_MOE_SPLIT_BATCH` | on / off | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
 +| `STRATA_MOE_SPLIT_SPARE` | number | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
- | `STRATA_MTP_KEEP` | on / off | NVIDIA and AMD | [MULTI_GPU.md](MULTI_GPU.md) |
- | `STRATA_MTP_Q8_SM60` | on / off | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md) |
- | `STRATA_MTP_ROOM_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_MTP_2TIER_VOCAB` | on / off | NVIDIA and AMD | - |
+ | `STRATA_MTP_COND_GRAPH` | on / off | NVIDIA | - |
+ | `STRATA_MTP_CONF_TAU` | text | NVIDIA and AMD | - |
 diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
-index 5ae42d093..e35b685fb 100644
+index dad1b7755..d8b537a76 100644
 --- a/engine/cmake/strata_gpu_engine.cmake
 +++ b/engine/cmake/strata_gpu_engine.cmake
-@@ -334,7 +334,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+@@ -347,7 +347,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
    # about arithmetic, and this one knows the ORDER the arithmetic happens in.
    add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
      src/core/remote_expert_opt.cu
 -    src/core/expert_cache.cpp src/core/native_head.cpp src/core/head_split.cpp src/core/dense_split.cu src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
 +    src/core/expert_cache.cpp src/core/native_head.cpp src/core/head_split.cpp src/core/dense_split.cu src/core/expert_split.cu src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
      src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
+     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp)
    target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 diff --git a/engine/include/strata/core/expert_split.hpp b/engine/include/strata/core/expert_split.hpp
 new file mode 100644
@@ -256,10 +256,10 @@ index 000000000..a8939790d
 +}  // namespace strata::core
 +#endif
 diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
-index 580cc3db3..162757b6c 100644
+index a0fb028c4..fcd0bc14e 100644
 --- a/engine/include/strata/core/verify.hpp
 +++ b/engine/include/strata/core/verify.hpp
-@@ -25,6 +25,7 @@
+@@ -26,6 +26,7 @@
  #include <cstdio>
  
  #include "strata/core/dense_split.hpp"
@@ -267,7 +267,7 @@ index 580cc3db3..162757b6c 100644
  #include "strata/core/head_split.hpp"
  #include "strata/core/expert_source.hpp"
  #include "strata/core/flag_order.hpp"
-@@ -785,6 +786,9 @@ private:
+@@ -814,6 +815,9 @@ private:
  #if defined(STRATA_HAVE_HEAD_SPLIT)
      std::unique_ptr<HeadSplit> head_split_;   ///< STRATA_HEAD_SPLIT: the split's other cards compute a share of the head (null: whole)
      std::unique_ptr<DenseSplit> dense_split_; ///< STRATA_DENSE_SPLIT: they compute a share of the layers' large matrices (null: whole)
@@ -828,10 +828,10 @@ index 000000000..465c9e08a
 +}  // namespace strata::core
 +#endif
 diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
-index 22ff2dba9..2b0f6eaa9 100644
+index e3e572e57..deedf6828 100644
 --- a/engine/src/core/verify.cpp
 +++ b/engine/src/core/verify.cpp
-@@ -1726,6 +1726,43 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+@@ -1775,6 +1775,43 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
          }
          if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
      }
@@ -875,7 +875,7 @@ index 22ff2dba9..2b0f6eaa9 100644
      std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                   (double) count.used / 1048576.0,
                   all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
-@@ -3841,6 +3878,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -4310,6 +4347,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
              }
          };
          bool hits_in_combine = false;
@@ -889,23 +889,23 @@ index 22ff2dba9..2b0f6eaa9 100644
          if (ar_on()) {
              strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
              stamp(l, 19, grp);
-@@ -3860,6 +3904,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
-                     return false;
+@@ -4341,6 +4385,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                                               hit_scratch_, bo_ + tb * N, cs);
+                     if (!ac_ran) { err = "verify: moe_ac_done refused"; return false; }
                  }
-             } else
 +#endif
 +#if defined(STRATA_HAVE_EXPERT_SPLIT)
-+            // STRATA_MOE_SPLIT: every card of the split computes the experts of its class; the rows land where the launch below
-+            // writes them (the plan above still ran: it is the one that reports an expert out of VRAM)
-+            if (xs_ok && expert_split_->takes(l, n)) {
-+                try {
-+                    expert_split_->record(l, ids_ + tb * K, nat_xq_ + (size_t) tb * (N / 32) * 36, parts_out, n, cs);
-+                } catch (const std::exception& e) { err = "verify experts: " + std::string(e.what()); return false; }
-+            } else
++                // STRATA_MOE_SPLIT: every card of the split computes the experts of its class; the rows land where the launch below
++                // writes them (the plan above still ran: it is the one that reports an expert out of VRAM)
++                if (!ac_ran && xs_ok && expert_split_->takes(l, n)) {
++                    try {
++                        expert_split_->record(l, ids_ + tb * K, nat_xq_ + (size_t) tb * (N / 32) * 36, parts_out, n, cs);
++                    } catch (const std::exception& e) { err = "verify experts: " + std::string(e.what()); return false; }
++                } else
  #endif
-             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
-             stamp(l, 20, grp);
-@@ -5904,7 +5957,18 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
+                 if (!ac_ran) grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
+             }
+@@ -6447,7 +6500,18 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
      return true;
  }
  
@@ -925,7 +925,7 @@ index 22ff2dba9..2b0f6eaa9 100644
  void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
  
  bool Verifier::run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0, PoolMultiFn pool, void* user,
-@@ -6106,6 +6170,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
+@@ -6749,6 +6813,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
      h_commit_[0] = n_keep;
      h_commit_[1] = n_keep - 1;
      for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
@@ -933,7 +933,7 @@ index 22ff2dba9..2b0f6eaa9 100644
      if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
          // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
          // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
-@@ -6137,7 +6202,10 @@ bool Verifier::commit(int n_keep, std::string& err) {
+@@ -6780,7 +6845,10 @@ bool Verifier::commit(int n_keep, std::string& err) {
          // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
          // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
          // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
@@ -945,7 +945,7 @@ index 22ff2dba9..2b0f6eaa9 100644
              const cudaError_t se = cudaStreamSynchronize(cs_);
              if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
          } else {
-@@ -6160,7 +6228,14 @@ bool Verifier::commit(int n_keep, std::string& err) {
+@@ -6803,7 +6871,14 @@ bool Verifier::commit(int n_keep, std::string& err) {
      }
  #endif
      ms_commit += ms_since(t0);
@@ -962,10 +962,10 @@ index 22ff2dba9..2b0f6eaa9 100644
  
  bool Verifier::commit_deferred() const {
 diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
-index 795c696ca..dac0931f0 100644
+index 6eecc504f..2a5e89d78 100644
 --- a/terminal/data/settings-register.json
 +++ b/terminal/data/settings-register.json
-@@ -4831,6 +4831,36 @@
+@@ -4954,6 +4954,36 @@
     "retire_after": "",
     "retired_in": ""
    },
@@ -1002,7 +1002,7 @@ index 795c696ca..dac0931f0 100644
    {
     "name": "STRATA_COMMIT_SYNC",
     "backends": [
-@@ -6764,23 +6794,23 @@
+@@ -7038,23 +7068,23 @@
    {
     "name": "STRATA_DENSE_SPLIT",
     "backends": [
@@ -1030,7 +1030,7 @@ index 795c696ca..dac0931f0 100644
     "default_state": null,
     "code_default": null,
     "engine_sets": [],
-@@ -6789,7 +6819,7 @@
+@@ -7063,7 +7093,7 @@
     "launch_sets": [],
     "launch_reads": [],
     "doc_mentions": [
@@ -1039,7 +1039,7 @@ index 795c696ca..dac0931f0 100644
     ],
     "first_commit": "",
     "first_date": "",
-@@ -6805,17 +6835,17 @@
+@@ -7079,17 +7109,17 @@
    {
     "name": "STRATA_DENSE_SPLIT_BATCH",
     "backends": [
@@ -1060,7 +1060,7 @@ index 795c696ca..dac0931f0 100644
     "default_state": null,
     "code_default": null,
     "engine_sets": [],
-@@ -6824,7 +6854,9 @@
+@@ -7098,7 +7128,9 @@
     "launch_sets": [],
     "launch_reads": [],
     "doc_mentions": [
@@ -1071,7 +1071,7 @@ index 795c696ca..dac0931f0 100644
     ],
     "first_commit": "",
     "first_date": "",
-@@ -6840,13 +6872,13 @@
+@@ -7114,13 +7146,13 @@
    {
     "name": "STRATA_DENSE_SPLIT_VIA",
     "backends": [
@@ -1087,7 +1087,7 @@ index 795c696ca..dac0931f0 100644
       "fn": "getenv"
      }
     ],
-@@ -6859,7 +6891,7 @@
+@@ -7133,7 +7165,7 @@
     "launch_sets": [],
     "launch_reads": [],
     "doc_mentions": [
@@ -1096,7 +1096,7 @@ index 795c696ca..dac0931f0 100644
     ],
     "first_commit": "",
     "first_date": "",
-@@ -18327,17 +18359,17 @@
+@@ -19200,17 +19232,17 @@
    {
     "name": "STRATA_HEAD_SPLIT",
     "backends": [
@@ -1117,7 +1117,7 @@ index 795c696ca..dac0931f0 100644
     "default_state": null,
     "code_default": null,
     "engine_sets": [],
-@@ -18346,7 +18378,8 @@
+@@ -19219,7 +19251,8 @@
     "launch_sets": [],
     "launch_reads": [],
     "doc_mentions": [
@@ -1127,7 +1127,7 @@ index 795c696ca..dac0931f0 100644
     ],
     "first_commit": "",
     "first_date": "",
-@@ -46912,6 +46945,96 @@
+@@ -47962,6 +47995,96 @@
     "retire_after": "",
     "retired_in": ""
    },

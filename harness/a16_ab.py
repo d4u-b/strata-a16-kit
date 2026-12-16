@@ -276,6 +276,25 @@ MOE = [
                  dict(MALL, STRATA_VERIFY_NODES="1", **dict(PROF, **P4))), rounds=1),
 ]
 ARMS += MOE
+# Round 15: Strata 0.2.32 (engine 0.1.81) with the A16 patches moved onto it, against 0.2.30 (engine 0.1.79).  The same arms run
+# once per release (./kit round <instance> --release <name> -- --stage update).  Every arm sets every switch, so the instance's
+# config does not leak in; the layers are the live 11 / 11 / 11 / 7 with the direct hand-over.  "text = base" in each summary says
+# whether the A16 switches keep the text of upstream's own path (u_ref) on that release.
+UP_OFF = {"STRATA_VHEAD_BITPLANE": "0", "STRATA_PIPED_MTP": "2", "STRATA_QSA_SPLIT_ATTN": "1", "STRATA_PIPED_LOOKUP": "1",
+          "STRATA_TOPK_SPLIT": "1", "STRATA_GU_NT512": "0", "STRATA_P2P_HANDOFF": "1", "STRATA_HEAD_SPLIT": "",
+          "STRATA_DENSE_SPLIT": "", "STRATA_DENSE_SPLIT_BATCH": "", "STRATA_MOE_SPLIT": "0", "STRATA_MOE_SPLIT_BATCH": "0",
+          "STRATA_MOE_SPLIT_SPARE": "", "STRATA_COMMIT_OVERLAP": "0", "STRATA_NATIVE_DENSE_ARENA": ""}
+UP_A16 = {"STRATA_HEAD_SPLIT": "all", "STRATA_DENSE_SPLIT": "all", "STRATA_DENSE_SPLIT_BATCH": "0", "STRATA_MOE_SPLIT": "1",
+          "STRATA_COMMIT_OVERLAP": "1"}
+def up_arm(name, why, env=None):
+    return {"name": name, "why": why, "layer_split": "11,22,33", "env": dict(UP_OFF, **(env or {})), "args_add": list(PM)}
+UPDATE = [
+    up_arm("u_ref", "the live setting with every A16 switch off: upstream's own path on the same layers"),
+    up_arm("u_fast", "the live setting: round 14's m_fast, layers 11 / 11 / 11 / 7, the direct hand-over", UP_A16),
+    up_arm("u_mem", "u_fast with the dense matrices in one VRAM slab (STRATA_NATIVE_DENSE_ARENA, new in 0.2.32: 0.2.30 "
+                    "ignores it)", dict(UP_A16, STRATA_NATIVE_DENSE_ARENA="1")),
+]
+ARMS += UPDATE
 # The stages of the full run (run_all.sh): each is one harness call into its own folder
 STAGES = {
     "split": "base,split_head,split_12,split_12_13,split_13,piped1,piped1_s11,piped1_s12,piped1_s13",
@@ -289,6 +308,7 @@ STAGES = {
     "dense": "base," + ",".join(x["name"] for x in DENSE),
     "moe": "base," + ",".join(x["name"] for x in MOE),
     "solo": "base,spec2,spec4,spec4_p03,minp07,speccost,hc_last",
+    "update": "base,u_ref,u_fast,u_mem",
 }
 DEFAULT_ARMS = "base,pw2,pw2_mtp0,pw2_mtp0_p2p,overlap,p2p,cards3"
 

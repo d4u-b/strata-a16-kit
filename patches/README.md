@@ -7,9 +7,22 @@ the same tree every time: the kit records its hash in `RELEASE.json`.
 |---|---|---|---|
 | `a16/0001-head-and-matrix-split` | the output heads and the large matrices of one request run on all cards of a layer split | `STRATA_HEAD_SPLIT`, `STRATA_DENSE_SPLIT`, `STRATA_DENSE_SPLIT_BATCH` | rounds 6 to 9 |
 | `a16/0002-expert-split-and-commit-overlap` | the experts of one request run on all cards; commits run at the same time | `STRATA_MOE_SPLIT`, `STRATA_MOE_SPLIT_BATCH`, `STRATA_MOE_SPLIT_SPARE`, `STRATA_COMMIT_OVERLAP` | round 14: one request 11% to 16% faster, same text in all 10 starts |
-| `optional/qwen4-iq3-kernel` | a change to the IQ3 kernel made on the server in round 10 (`STRATA_GU_NT512` for IQ3 types, `STRATA_DOWN_SUB16`) | `STRATA_GU_NT512`, `STRATA_DOWN_SUB16` | round 10: no gain on clean runs. Kept for the record, not applied. |
+| `optional/qwen4-iq3-kernel` | a change to the IQ3 kernel made on the server in round 10 (`STRATA_GU_NT512` for IQ3 types, `STRATA_DOWN_SUB16`) | `STRATA_GU_NT512`, `STRATA_DOWN_SUB16` | round 10: no gain on clean runs. Kept for the record, not applied. Written for 0.2.30: on 0.2.32 one block in `iq_kernels.cu` (`native_gu_fused_kernel`) no longer applies, and it was not moved. |
 
 The numbers and what was not tested are in [../results/RESULTS.md](../results/RESULTS.md).
+
+### Moved to Strata 0.2.32 (2026-12-16)
+
+Both patches had conflicts in `engine/src/core/verify.cpp` and `mtp.cpp`, now resolved. Upstream added:
+
+- fused q/k/v and gate projections for 8-bit (Q8_0) matrices. On a layer that `STRATA_DENSE_SPLIT` divides, they
+  stay off: the cards compute those matrices already. They need the query or input matrices in 8 bits too; IQ3_XXS
+  has those in 4 to 6 bits (ISTA-DASLab's model card), so for it nothing changes. The K-quant builds have them in 8.
+- a smaller draft vocabulary (`STRATA_MTP_2TIER_VOCAB`, opt-in). The divided draft head runs only with the whole
+  vocabulary; with a smaller one the head runs on its own card, as upstream does.
+- a fused shared expert (`STRATA_MOE_SH9`, on by default only on RTX 50 cards). Where it runs, the experts are not
+  divided.
+- its own block around the experts' launch. `STRATA_MOE_SPLIT` sits inside it.
 
 ## Rules for a change
 

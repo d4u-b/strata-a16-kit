@@ -21,7 +21,7 @@ HELP = """strata-a16-kit
   ./kit speed <instance> [--try '...']    test its speed, as it is and with other settings; the config stays as it is
   ./kit bundle [--images] [--release]  everything to carry to the other machine, as files (4 GB, once)
   ./kit sync make|apply|status|forget  after that: one small file with only what the other machine lacks
-  ./kit round ...                   a measurement round with the harness
+  ./kit round ...                   a measurement round with the harness (--releases OLD,NEW: two releases side by side)
   ./kit ui [--background|--stop]    the same commands as a web page (docs/UI.md)
   ./kit share init|server|key|limit|start|stop|status|check|pi|config|mode   one model name for the team, in front of
                                     Strata and llama-server servers; modes switch this machine's instances (docs/SHARE.md)

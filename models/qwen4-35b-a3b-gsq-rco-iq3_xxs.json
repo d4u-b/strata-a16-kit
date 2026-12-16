@@ -8,7 +8,7 @@
   "note": "Sizes and checksums are the repository's own at this revision (read 2026-12-14). Shard 2 is not needed: the BF16 table replaces it."
  },
  "upstream": {
-  "note": "What Strata's own setup does for this build (strata 0.2.30). When the pin moves, compare these files: ./kit source update lists the ones that changed.",
+  "note": "What Strata's own setup does for this build (strata 0.2.30; checked again for 0.2.32: the same drafter file, memory figures and profile writer). When the pin moves, compare these files: ./kit source update lists the ones that changed.",
   "build": "GSQ-RCO-IQ3_XXS",
   "watch": [
    "terminal/tools/qwen4_split_gguf.py",

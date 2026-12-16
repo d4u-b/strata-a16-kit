@@ -83,14 +83,29 @@ cd /path/to/strata-a16-kit
 To compile on the server instead, it needs the build image once (`./kit sync make --build-image`, or the bundle).
 Then send the sync with `--no-release` and run `./kit source apply && ./kit build` there.
 
-Then measure before you switch. A new release can move the speed in either direction:
+Then measure before you switch. A new release can move the speed in either direction. One command runs the same
+arms on the release in use and on the new one, and puts the two side by side:
 
 ```sh
-./kit serve stop <instance>                                  # a round needs the cards
-./kit round <instance> --name <release>-check -- --arms base,m_fast --rounds 3 --sample --long
+./kit round <instance> --releases <old>,<new> --pause --name <short name> -- --stage update --rounds 3 --sample --long
 ```
 
-Nobody else may send requests during a round. Compare with the last round of the release in production. Only then:
+- `--pause` stops every instance of the kit that holds a card (the two of a 2 + 2 mode, for example) and starts them
+  again at the end, also when the round fails. With `./kit share`, the router sends the team to the other servers
+  meanwhile.
+- The arms are written for 4 cards (layers 11 / 11 / 11 / 7). Run the round on a 4-card instance. If you have none:
+  `./kit model config <recipe> --instance r4 --variant 4gpu` writes one and starts nothing.
+- `--stage update` is four arms: `base` (the instance as it is), `u_ref` (the live setting with every A16 switch
+  off: upstream's own path), `u_fast` (the live setting written out) and `u_mem` (with the dense matrices in one VRAM
+  slab, new in 0.2.32). Every arm sets every switch, so both releases run the same thing.
+- The table at the end is also in `<data>/rounds/<name>-<new>/compare.md`: one request and four requests, the most
+  memory on a card, and whether the text stayed the same. Within one release, `u_ref` and `u_fast` must give
+  `base`'s text: then the A16 switches still keep upstream's answers. Between releases the text may differ: a new
+  engine can round differently.
+- Round 14 took 57 minutes for 17 arm runs on the server. `--stage update` with `--rounds 3` on two releases is 24.
+
+Nobody else may send requests to this machine during a round. `./kit sync make` afterwards carries the results to the
+laptop. Only then:
 
 ```sh
 vi <data>/configs/<instance>.kit.json      # "release": "<new release>"

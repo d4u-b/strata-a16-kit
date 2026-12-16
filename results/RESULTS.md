@@ -413,3 +413,11 @@ The server's owner tested with `./kit speed` and found two changes to `m_fast` f
 both since then. The figures and the memory of the cards with this split have not reached the kit; `./kit sync make` on the server
 brings the speed tests.
 
+
+## Strata 0.2.32: not measured yet (2026-12-16)
+
+The A16 patches are moved onto Strata 0.2.32 (engine 0.1.81), and its release `0.2.32-a16.1` is built. It has not
+run on a card. Upstream's CUDA work in it (Strata PR #9141) was measured +6.7% on one RTX 3090 by one community tester; it was
+not measured on an A16. The round that decides it: `./kit round <instance> --releases 0.2.30-a16.1,0.2.32-a16.1
+--pause --name r15 -- --stage update --rounds 3 --sample --long` (docs/UPDATING.md). The live config stays on 0.2.30
+until that round shows the new engine faster and its text right.

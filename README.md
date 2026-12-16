@@ -107,7 +107,8 @@ from the server to the laptop.
 ./kit serve plan|start|stop|logs|delete <instance>      ./kit serve status
 ./kit tune <instance> [name=value ...] | --list     see and change the engine settings (docs/TUNE.md)
 ./kit speed <instance> [--try 'name=value ...']     test the speed, as it is or with other settings
-./kit round <instance> [--name N] -- <harness arguments>
+./kit round <instance> [--name N] [--releases OLD,NEW] [--pause] -- <harness arguments>
+                                  (--releases: the same arms on two releases, side by side; docs/UPDATING.md)
 ./kit bundle [--images] [--release]
 ./kit sync make|apply|status|forget         small files after the first bundle (docs/SYNC.md)
 ./kit ui [--background|--stop|--url]        the same commands as a web page (docs/UI.md)
