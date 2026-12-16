@@ -81,9 +81,9 @@ should give the same bytes on the server; a difference is worth a look. First 16
 - **Restart rules** (`--restart unless-stopped`) and what happens to an instance when the server reboots.
 - **Qwen3.8-Flash-Next.** Its engine is built. There is no recipe for it yet, and its model files were not
   downloaded.
-- **Strata 0.2.32 on the cards.** The update ran to the end on the laptop (above). Its engine has not run on a card:
-  whether the A16 switches keep upstream's text there, and its speed against 0.2.30, are for the server's round
-  (docs/UPDATING.md, `--stage update`).
+- **Strata 0.2.32 on the cards** ran round 15 on the server (results/RESULTS.md): 24 starts, all fine, the A16
+  switches keep upstream's text. Not run with it: the 3-card, 2-card and 1-card variants, the router layouts, the
+  `./kit share` modes, and Qwen3.8-Flash-Next.
 - **Sync on the server.** All of the above ran on the laptop. Not seen there: `zstd` unpacking a release, the
   file's `unpack.sh` after the real bundle, a release replaced under a stopped real instance, a real round's results
   on the way back.

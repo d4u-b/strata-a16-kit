@@ -414,10 +414,39 @@ both since then. The figures and the memory of the cards with this split have no
 brings the speed tests.
 
 
-## Strata 0.2.32: not measured yet (2026-12-16)
+## Round 15: Strata 0.2.32 against 0.2.30 (2026-12-16)
 
-The A16 patches are moved onto Strata 0.2.32 (engine 0.1.81), and its release `0.2.32-a16.1` is built. It has not
-run on a card. Upstream's CUDA work in it (Strata PR #9141) was measured +6.7% on one RTX 3090 by one community tester; it was
-not measured on an A16. The round that decides it: `./kit round <instance> --releases 0.2.30-a16.1,0.2.32-a16.1
---pause --name r15 -- --stage update --rounds 3 --sample --long` (docs/UPDATING.md). The live config stays on 0.2.30
-until that round shows the new engine faster and its text right.
+The same four arms on each release, on the server's 4 A16 cards, one after the other: `./kit round r4 --releases
+0.2.30-a16.1,0.2.32-a16.1 --pause -- --stage update --rounds 3 --sample --long`. Layers 11 / 11 / 11 / 7, the direct
+hand-over, 4 requests at once, 256K context, sampled with fixed seeds. 24 starts, none failed, no answer that repeats
+itself. `base` is the recipe's `4gpu` and has the same switches as `u_fast`, so each release ran that setting twice:
+the two differ by 0.1% with one request and 1.5 to 2.5% with four. That is the noise.
+
+| arm | one request, tok/s | four requests, tok/s | long talk, one request | most memory on a card, MiB | text = base |
+|---|---|---|---|---|---|
+| `base` | 76.3 -> 74.3 | 113.5 -> 125.1 (+10.2%) | 78.6 -> 78.6 | 14,197 -> 14,151 | 9/9, 9/9 |
+| `u_ref` (A16 switches off) | 52.1 -> 50.6 | 89.2 -> 93.6 (+4.9%) | 56.4 -> 55.5 | 11,667 -> 11,623 | 9/9, 9/9 |
+| `u_fast` | 76.2 -> 74.3 | 115.2 -> 122.1 (+6.0%) | 77.5 -> 79.2 | 14,197 -> 14,151 | 9/9, 9/9 |
+| `u_mem` (+ `STRATA_NATIVE_DENSE_ARENA=1`) | 76.1 -> 74.3 | 114.7 -> 122.1 (+6.4%) | 78.4 -> 80.4 | 14,219 -> 14,011 | 9/9, 9/9 |
+
+Medians of 9 answers (3 prompts, 3 runs) for one request, of 3 runs for four requests, of 9 turns of 385 to 400 tokens
+at 81K and 50K tokens of context for the long talk.
+
+- **The A16 switches keep upstream's text on 0.2.32.** With one request, every arm gave `base`'s text for all 9
+  answers, `u_ref` too. Between the releases the text differs (0 of 9 the same), in `u_ref` as well: upstream's
+  engine rounds differently, not the patches.
+- **One request: the same speed.** The median of 9 is one prompt's answer. By prompt (means of 3 runs), 0.2.32 is -1.1 to
+  +2.0% on code (one slow run of 85.5 tok/s now and then, on both releases), +1.4 to +2.0% on prose and -2.4 to
+  -2.9% on facts. Its answer to the facts prompt keeps fewer drafts (58.9%
+  instead of 64.0%); prose keeps more. One step of the engine (time over the steps it took) is 0.3 to 2.0% slower.
+- **Four requests: faster.** The runs of the three arms with the A16 switches: 0.2.30 112.0 to 119.2 tok/s, 0.2.32
+  118.4 to 125.3 (only 0.2.30's best and 0.2.32's worst overlap); `u_ref` 86.5 to 91.2, then 93.0 to 95.9. With four
+  requests 0.2.32 offers 9% fewer drafts (1,025 instead of 1,123 per 1,600 tokens) and keeps 5% more (725 instead of
+  690). Why it drafts that way was not looked up in upstream's code.
+- **Long talks** (one request at 81K tokens): the same, 78.6 and 78.6. Reading the 81K-token prompt: 2,347 and 2,366
+  tok/s. Two requests at once: -5 to +7% by arm, no direction.
+- **The dense arena** (`u_mem`, new in 0.2.32): its slab holds 204 to 362 MiB per card, and the cards use 88 to 142 MiB
+  less than `u_fast` (most on a card: 14,011 MiB instead of 14,151). Speed and text as `u_fast`. Not in the recipe:
+  it saves memory, it was not measured faster.
+- **Four requests' text is not fixed from run to run**, on either release: `base` against `u_fast`, the same switches,
+  11 of 12 on 0.2.30 and 8 of 12 on 0.2.32. One request: 9 of 9 always.
