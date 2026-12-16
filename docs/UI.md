@@ -39,7 +39,7 @@ browser remembers it, and the address bar no longer shows it.
 | Models | Check a recipe's files, see the steps, prepare. |
 | Build | Apply the patches, move to a new Strata release, build or load the images, compile the engines, see the releases. |
 | Sync | Make a sync file and download it; upload a file from the other machine and apply it. |
-| Measure | Start a round, see the arms, read the results. |
+| Measure | Start a round (also the same arms on two releases side by side, with the instances paused), see the arms, read the results. |
 | Tasks | Every command the page ran, with its output. |
 
 **The page has no commands of its own.** Every button runs one `./kit` command. The panel at the bottom shows that

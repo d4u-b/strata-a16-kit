@@ -529,8 +529,12 @@ def action(name, p):
             extra = shlex.split(str(p.get("args") or ""))
         except ValueError as e:
             raise Bad("the harness arguments do not read: %s" % e)
+        rels = word(p, "releases", re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*,[A-Za-z0-9][A-Za-z0-9._+-]*$"), need=False)
+        if rels and rel:
+            raise Bad("releases: two release names, OLD,NEW, and no single release with them")
         return "Round on %s" % inst, ["round", inst] + (["--name", rname] if rname else []) + (["--release", rel] if rel else []) + \
-            flags(p, ("mock", "--mock"), ("force", "--force")) + (["--"] + extra if extra else []), "round"
+            (["--releases", rels] if rels else []) + flags(p, ("mock", "--mock"), ("force", "--force"), ("pause", "--pause")) + \
+            (["--"] + extra if extra else []), "round"
     raise Bad("the page asked for something the kit does not have: %s" % name)
 
 

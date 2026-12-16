@@ -689,7 +689,17 @@
   function vMeasure() {
     const insts = list(L.instances);
     const sel = h('select', { name: 'r-inst' }, insts.map((i) => h('option', { value: i.name }, i.name)));
-    const params = (extra) => ({ instance: val('r-inst'), round: val('r-name'), args: extra === undefined ? val('r-args') : extra, mock: val('r-mock'), force: val('r-force') });
+    const rels = err(S.releases) ? [] : S.releases.rows.map((r) => r.name);
+    const relSel = (name, none) => h('select', { name }, [h('option', { value: '' }, none)].concat(rels.map((r) => h('option', { value: r }, r))));
+    const two = () => (val('r-old') && val('r-new') ? val('r-old') + ',' + val('r-new') : '');
+    const params = (extra) => ({ instance: val('r-inst'), round: val('r-name'), args: extra === undefined ? val('r-args') : extra, mock: val('r-mock'), force: val('r-force'),
+      releases: extra === undefined ? two() : '', pause: extra === undefined ? val('r-pause') : false });
+    const startRound = () => {
+      if (!!val('r-old') !== !!val('r-new') || (val('r-old') && val('r-old') === val('r-new'))) { fail(new Error('To compare, choose two different releases (or neither).')); return; }
+      const what = two() ? 'The same arms run on ' + val('r-old') + ' and then on ' + val('r-new') + ', and a table puts them side by side (compare.md). ' : '';
+      go('round', params(), ['Start the round?', what + (val('r-pause') ? 'The instances on the cards stop now and start again at the end. ' : 'A round needs the cards: stop the instance on them first. ') +
+        'Nobody else may send requests while it runs.', 'Start']);
+    };
     const rounds = list(S.rounds);
     const openFile = async (r, f) => {
       try {
@@ -708,10 +718,14 @@
         field('Instance (its config is the base)', sel),
         field('Name of the round', h('input', { type: 'text', name: 'r-name', placeholder: 'empty: the date and time' })),
         h('label', { class: 'field full' }, 'Arguments for the harness', h('input', { type: 'text', name: 'r-args', class: 'wide', value: '--arms base,m_fast --rounds 3 --sample' })),
+        field('Compare: the release in use', relSel('r-old', 'none: one release')),
+        field('with the new release', relSel('r-new', 'none')),
+        h('p', { class: 'note full' }, 'A new Strata release: choose both, and --stage update --rounds 3 --sample --long as the arguments (docs/UPDATING.md).'),
+        h('div', { class: 'full' }, check('r-pause', 'Stop the instances on the cards for the round, and start them again after it')),
         h('div', { class: 'full' }, check('r-mock', "A dry run with Strata's mock engine: no cards, checks the harness only")),
         h('div', { class: 'full' }, check('r-force', 'Run even when the cards hold memory already')),
         h('div', { class: 'full row' },
-          button('Start the round', () => go('round', params(), ['Start the round?', 'A round needs the cards: stop the instance on them first. Nobody else may send requests while it runs.', 'Start']), 'primary'),
+          button('Start the round', startRound, 'primary'),
           button('Show the arms', () => go('round', Object.assign(params('--list'), { mock: true, round: '' }))),   // a list starts no engine and needs no card
           h('span', { class: 'note' }, 'Always measure with sampling (--sample): a test with greedy answers only missed a broken switch once.')))
         : h('p', { class: 'note' }, 'A round needs a config. Write one under Serve.')),

@@ -104,6 +104,9 @@ arms on the release in use and on the new one, and puts the two side by side:
   engine can round differently.
 - Round 14 took 57 minutes for 17 arm runs on the server. `--stage update` with `--rounds 3` on two releases is 24.
 
+On the page: **Measure**, choose the instance and the two releases, tick "Stop the instances on the cards", put
+`--stage update --rounds 3 --sample --long` as the arguments, and start.
+
 Nobody else may send requests to this machine during a round. `./kit sync make` afterwards carries the results to the
 laptop. Only then:
 
