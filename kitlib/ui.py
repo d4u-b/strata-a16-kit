@@ -226,12 +226,13 @@ def state():
 def instance_state():
     from . import models, serve, speed, tune
     out = run([podman(), "ps", "-a", "--filter", "label=" + serve.LABEL, "--format",
-               "{{index .Labels \"%s\"}}|{{.Status}}|{{index .Labels \"strata-a16.release\"}}|{{index .Labels \"%s\"}}|{{index .Labels \"%s\"}}|{{index .Labels \"%s\"}}" % (
-                   serve.LABEL, serve.CARDS, serve.TRIAL, serve.SETTINGS)], check=False, capture=True)
+               "{{index .Labels \"%s\"}}|{{.Status}}|{{index .Labels \"strata-a16.release\"}}|{{index .Labels \"%s\"}}|{{index .Labels \"%s\"}}|{{index .Labels \"%s\"}}|{{index .Labels \"%s\"}}" % (
+                   serve.LABEL, serve.CARDS, serve.TRIAL, serve.SETTINGS, serve.cpumod.LABEL)], check=False, capture=True)
     cont = {}
     for line in (out or "").splitlines():
-        f = (line.split("|") + [""] * 5)[:6]
-        cont[f[0]] = {"status": f[1], "release": f[2], "cards": f[3], "trial": bool(f[4].strip()), "settings": f[5].strip()}
+        f = (line.split("|") + [""] * 6)[:7]
+        cont[f[0]] = {"status": f[1], "release": f[2], "cards": f[3], "trial": bool(f[4].strip()), "settings": f[5].strip(),
+                      "cpus": f[6].strip()}
     rows = []
     for name in models.instances():
         p = models.config_path(name)
@@ -241,12 +242,15 @@ def instance_state():
         row = {"name": name, "port": c.get("port"), "parallel": parallel, "context": ctx,
                "engines": len(c.get("replicas") or []) or 1, "recipe": kit.get("recipe", ""), "variant": kit.get("variant", ""),
                "layout": kit.get("layout", ""), "release": kit.get("release", ""), "cards": models.asked_cards(c, kit),
+               "cpu_cores": kit.get("cpu_cores") or 0, "cpus": "",
                "sizes": [len(e) for e in models.engine_cards(c)], "on": "", "state": "none", "status": "", "runs": "",
                "trial": False, "stale": False, "now": None, "changes": part(lambda: tune.short_changes(c, tune.recipe_config(name, kit)))}
         k = cont.get(name)
         if k:
             up = k["status"].lower().startswith("up")
             row.update({"status": k["status"], "runs": k["release"], "state": "stopped"})
+            if k["cpus"] and k["cpus"] != "all":
+                row["cpus"] = serve.cpumod.short(serve.cpumod.cpu_list(k["cpus"]))
             if up:
                 answers, loaded, _ = serve.health(int(c.get("port") or 0), 1) if c.get("port") else (False, False, "")
                 row["state"] = "loaded" if loaded else "loading" if answers else "starting"
@@ -500,10 +504,12 @@ def action(name, p):
             return "Logs of %s" % inst, ["serve", "logs", inst, "-n", str(number(p, "n", 1, 5000) or 200)], None
         restart = one_of(p, "restart", ("no", "on-failure:3", "unless-stopped"), need=False)
         cards = word(p, "gpus", CARDS, need=False)
+        cores = word(p, "cpu_cores", re.compile(r"^(all|[1-9][0-9]{0,3})$"), need=False)
         return "Start %s" % inst, ["serve", "start", inst] + (["--release", rel] if rel else []) + \
             flags(p, ("mock", "--mock"), ("replace", "--replace"), ("no_wait", "--no-wait"), ("force", "--force")) + \
             ["--set=" + w for w in settings_in(p, "set")] + \
-            (["--restart", restart] if restart else []) + (["--gpus", cards] if cards else []) + sizes(p), "serve:" + inst
+            (["--restart", restart] if restart else []) + (["--gpus", cards] if cards else []) + \
+            (["--cpu-cores", cores] if cores else []) + sizes(p), "serve:" + inst
     if name == "serve.status":
         return "What runs", ["serve", "status"], None
     if name == "serve.release":

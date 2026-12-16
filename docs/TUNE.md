@@ -47,6 +47,27 @@ without a word (`--force` sets it all the same). `STRATA_VHEAD_BITPLANE=1` is re
 
 Behind a router the settings go to every engine they count for.
 
+### Two instances on one machine
+
+When `3gpu` and `1gpu` run side by side, their engines put their CPU threads on the same cores (see
+[MODELS.md](MODELS.md#which-cpu-cores)). To measure it, run a speed test on **both at the same time**, because the cores
+matter only while both answer. The page lets you start one test for each instance at once. On a terminal, use two
+shells:
+
+```sh
+./kit speed qwen4-1gpu --only one,two --label "every CPU"      # in one shell
+./kit speed qwen4-3gpu --only one,two --label "every CPU"      # in the other, at the same time
+./kit serve start qwen4-3gpu --replace --cpu-cores 16
+./kit serve start qwen4-1gpu --replace --cpu-cores 24
+./kit speed qwen4-1gpu --only one,two --label "16 + 24 cores"  # again both at once
+./kit speed qwen4-3gpu --only one,two --label "16 + 24 cores"
+```
+
+Then the same with `aux_cpus=auto` on both. It moves the engine's helper threads (the card driver's, the prompt
+helpers) off the host thread's core, onto its second hardware thread and onto a core no expert thread uses, never onto
+an expert thread's core. An `STRATA_AUX_CPUS` list of the expert threads' second hardware threads would put them
+exactly there: Strata takes a list as given, without those CPUs taken out.
+
 ## The speed test
 
 | Test | What it asks | What you read from it |

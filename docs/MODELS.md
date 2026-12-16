@@ -175,6 +175,33 @@ To change it later, at a start:
 Inside the container the cards count from 0, so the config always says `"gpu": [0, 1, 2]` for three cards, whichever
 three they are. The host's numbers, or `auto`, are in `<instance>.kit.json` (`host_gpus`).
 
+### Which CPU cores
+
+Two instances on one machine (`3gpu` beside `1gpu`) do not know of each other. Each engine places its threads as if
+it were alone: on the NUMA node of its cards, the host thread on the node's first core, the expert threads on the next
+cores, up to 32. So both use the same cores, and their expert threads wait on each other. `--cpu-cores N` gives an
+instance N whole cores of its own, with their second hardware threads:
+
+```sh
+./kit serve start qwen4-3gpu --replace --cpu-cores 16     # from now on, as --gpus
+./kit serve start qwen4-1gpu --replace --cpu-cores 24
+./kit serve start qwen4-1gpu --replace --cpu-cores all    # back: every CPU, as before
+./kit serve status                                        # the CPUs each one runs on
+```
+
+The kit takes the cores on the NUMA node of the instance's cards (from `nvidia-smi` and `/sys`), the first ones that
+no other running instance of the kit holds, and starts the server under `taskset`. A start that finds too few free
+cores is refused before anything is stopped, and nothing is written. The engine then plans inside those CPUs: the host
+thread on the first core, the expert threads on the others (one core is kept free from 17 cores up). This is read
+from Strata's code (`pool.cpp`, `card_node.hpp`); the engine's log shows it at each start, in the line that names the
+pool's processors. Without `--cpu-cores` nothing changes: no `taskset`, every CPU. The setting is `cpu_cores` in
+`<instance>.kit.json`. On the page: Serve, "CPU cores" beside the cards.
+
+A router of several engines behind one port (`--layout`) needs none of this: Strata's server gives its engines
+separate cores by itself (`serve/replicas.py`). `--cpu-cores` on a router bounds the cores all its engines share.
+
+Whether it is faster, and which split, is not measured. See [TUNE.md](TUNE.md#two-instances-on-one-machine).
+
 ### Context and requests at once
 
 ```sh

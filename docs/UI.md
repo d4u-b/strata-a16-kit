@@ -33,7 +33,7 @@ browser remembers it, and the address bar no longer shows it.
 | Section | What you can do |
 |---|---|
 | Overview | See the machine, the release, the images, the cards' memory, what runs. Check the machine (`./kit doctor`). |
-| Serve | Start, stop, plan, read the logs of and delete an instance. Give one instance another release from now on (Start options). Write a new config from a recipe: one engine, or a router of several engines behind one port. Give the configs that exist the recipe's present switches. |
+| Serve | Start, stop, plan, read the logs of and delete an instance. Give one instance another release from now on (Start options). "CPU cores": whole cores of its own, on the NUMA node of its cards, for two instances on one machine; empty for every CPU. The line of a running instance names its CPUs. Write a new config from a recipe: one engine, or a router of several engines behind one port. Give the configs that exist the recipe's present switches. |
 | Tune | See and change the engine settings of an instance, test its speed, try other settings without touching the config, compare the results, see the speed of your programs' last requests ([TUNE.md](TUNE.md)). |
 | Share | One model name for your team in front of several servers: the modes of this machine (which instances run; one button switches), the servers and their state, the teammates' keys, limits and Pi config, the last requests and which server took them ([SHARE.md](SHARE.md)). |
 | Models | Check a recipe's files, see the steps, prepare. |

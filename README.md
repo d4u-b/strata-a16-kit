@@ -106,6 +106,7 @@ from the server to the laptop.
 ./kit model switches <instance>|--all [--dry-run]   configs that exist already take the recipe's present switches
 ./kit serve plan|start|stop|logs|delete <instance>      ./kit serve status
 ./kit serve release <release> <instance>...|--all   the release they start on from now on (nothing restarts)
+./kit serve start <instance> --cpu-cores N|all      N CPU cores of its own, on its cards' NUMA node (two instances on one machine)
 ./kit tune <instance> [name=value ...] | --list     see and change the engine settings (docs/TUNE.md)
 ./kit speed <instance> [--try 'name=value ...']     test the speed, as it is or with other settings
 ./kit round <instance> [--name N] [--releases OLD,NEW] [--pause] -- <harness arguments>

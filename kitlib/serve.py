@@ -18,6 +18,7 @@ import time
 
 from .core import Stop, data_dir, models_dir, need_image, podman, read_json, release_name, run, say, site, task_label, write_json
 from . import build
+from . import cpus as cpumod
 from .models import config_path, engine_cards, instances, set_cards, set_size
 
 LABEL = "strata-a16.instance"
@@ -193,13 +194,19 @@ def health(port, timeout=3):
 
 
 def start(name, rel=None, mock=False, replace=False, wait=True, force=False, restart=None, gpus=None, context=None, parallel=None,
-          settings=(), trial=None, notes=None):
+          settings=(), trial=None, notes=None, cpu_cores=None):
     """settings: name=value words of ./kit tune, written into the config.  trial: a config to run in place of the
     instance's own, which stays as it is.  notes: a list that gets what the engine could not do as asked."""
     cfg, kit = instance(name)
     if gpus:
         set_cards(cfg, kit, gpus)
     set_size(cfg, context, parallel)
+    if cpu_cores is not None:                                  # (from now on, as --gpus)
+        n = cpumod.setting(cpu_cores)
+        if n:
+            kit["cpu_cores"] = n
+        else:
+            kit.pop("cpu_cores", None)
     changes = []
     if settings:
         from . import tune
@@ -229,6 +236,9 @@ def start(name, rel=None, mock=False, replace=False, wait=True, force=False, res
             card_args([])                                      # (a machine without cards: says so)
         host_gpus = [] if mock or not cards_here() else choose_cards(name, cfg, kit, force)      # before anything is stopped
         cards = [] if mock else card_args(host_gpus)
+        cpus, where = [], ""
+        if kit.get("cpu_cores"):                               # (before anything is stopped, as the cards)
+            cpus, where = cpumod.choose(int(kit["cpu_cores"]), host_gpus, cpumod.held(name))
         if have:
             run([podman(), "rm", "-f", cname(name)], capture=True)
         if health(port, 1)[0]:
@@ -240,7 +250,7 @@ def start(name, rel=None, mock=False, replace=False, wait=True, force=False, res
         if trial is not None:
             os.makedirs(trial_path(""), exist_ok=True)
             write_json(trial_path(name + ".json"), cfg)
-        elif gpus or context or parallel or changes:
+        elif gpus or context or parallel or changes or cpu_cores is not None:
             if changes:
                 shutil.copy2(config_path(name), config_path(name)[:-5] + ".before-tune")
             write_json(config_path(name), cfg)
@@ -249,7 +259,9 @@ def start(name, rel=None, mock=False, replace=False, wait=True, force=False, res
             say("  " + line)
         seen = dict((p, os.path.getsize(p)) for _label, p in engine_logs(name, cfg))
         launch(name, rel, mock, "no" if trial is not None else restart or kit.get("restart") or site("KIT_RESTART", "no"),
-               port, host_gpus, cards, rdir, image, trial is not None, cfg)
+               port, host_gpus, cards, rdir, image, trial is not None, cfg, cpus)
+        if cpus:
+            say("  CPU: %d cores of %s, CPUs %s" % (int(kit["cpu_cores"]), where, cpumod.short(cpus)))
     say("  server log: %s\n  engine log: %s" % (data_dir("logs", name + ".server.log"), str(cfg.get("log", "")).replace("/data", data_dir(), 1)))
     if not wait:
         return 0
@@ -288,14 +300,15 @@ def fell_short(name, cfg, seen):
     return found
 
 
-def launch(name, rel, mock, restart, port, host_gpus, cards, rdir, image, trial=False, cfg=None):
+def launch(name, rel, mock, restart, port, host_gpus, cards, rdir, image, trial=False, cfg=None, cpus=()):
     from .tune import digest
     log = "/data/logs/%s.server.log" % name
-    inner = "cd /release/terminal && exec python serve/server.py --engine %s --config /data/configs/%s%s.json --port %d >> %s 2>&1" % (
-        "mock" if mock else "strata", ".trial/" if trial else "", name, port, log)
+    inner = "cd /release/terminal && exec %spython serve/server.py --engine %s --config /data/configs/%s%s.json --port %d >> %s 2>&1" % (
+        "taskset -c %s " % ",".join(str(c) for c in cpus) if cpus else "", "mock" if mock else "strata", ".trial/" if trial else "", name, port, log)
     cmd = [podman(), "run", "-d", "--name", cname(name), "--network", "host", "--security-opt", "label=disable",
            "--restart", restart, "--label", "%s=%s" % (LABEL, name), "--label", "strata-a16.release=%s" % rel,
-           "--label", "%s=%s" % (CARDS, ",".join(str(g) for g in host_gpus) or "none")] + (["--label", TRIAL + "=1"] if trial else []) + [
+           "--label", "%s=%s" % (CARDS, ",".join(str(g) for g in host_gpus) or "none"),
+           "--label", "%s=%s" % (cpumod.LABEL, ",".join(str(c) for c in cpus) or "all")] + (["--label", TRIAL + "=1"] if trial else []) + [
            "--label", "%s=%s" % (SETTINGS, digest(cfg or {})),
            "-v", "%s:/release:ro" % rdir, "-v", "%s:/models:ro" % models_dir(), "-v", "%s:/data" % data_dir(),
            "-e", "PYTHONDONTWRITEBYTECODE=1"] + cards + [image, "sh", "-c", inner]
@@ -376,6 +389,14 @@ def plan(name, rel=None):
         "router, %d engines behind one port" % len(res["engines"]) if res["router"] else "one engine"))
     if note:
         say(note)
+    cnote = "  CPU: " + cpumod.cores_text(kit)
+    if kit.get("cpu_cores") and os.path.isdir("/sys/devices/system/cpu"):
+        try:
+            got, where = cpumod.choose(int(kit["cpu_cores"]), host if isinstance(host, list) else [], cpumod.held(name))
+            cnote += "; now that would be %s on %s" % (cpumod.short(got), where)
+        except Stop as e:
+            cnote += ". Now it would not start: %s" % e
+    say(cnote)
     for e in res["engines"]:
         a = e["args"]
         val = lambda f: a[a.index(f) + 1] if f in a and a.index(f) + 1 < len(a) else "-"   # noqa: E731
@@ -405,15 +426,17 @@ def stop(name):
 
 def status():
     out = run([podman(), "ps", "-a", "--filter", "label=" + LABEL, "--format",
-               "{{.Names}}|{{.Status}}|{{index .Labels \"strata-a16.release\"}}|{{index .Labels \"%s\"}}" % LABEL], check=False, capture=True)
-    rows = [l.split("|") for l in (out or "").splitlines() if l.strip()]
+               "{{.Names}}|{{.Status}}|{{index .Labels \"strata-a16.release\"}}|{{index .Labels \"%s\"}}|{{index .Labels \"%s\"}}" % (
+                   LABEL, cpumod.LABEL)], check=False, capture=True)
+    rows = [(l.split("|") + [""])[:5] for l in (out or "").splitlines() if l.strip()]
     if not rows:
         say("the kit runs no instance here")
-    for n, st, rel, inst in rows:
+    for n, st, rel, inst, cl in rows:
         port = int((read_json(config_path(inst), {}) or {}).get("port") or 0)
         up, loaded, _ = health(port, 2) if port and st.lower().startswith("up") else (False, False, "")
-        say("%-34s %-22s release %-16s port %-6s %s" % (n, st, rel, port or "?",
-                                                         "model loaded" if loaded else "answers, still loading" if up else "does not answer"))
+        say("%-34s %-22s release %-16s port %-6s %s%s" % (n, st, rel, port or "?",
+                                                           "model loaded" if loaded else "answers, still loading" if up else "does not answer",
+                                                           "   CPUs %s" % cpumod.short(cpumod.cpu_list(cl)) if cl and cl != "all" else ""))
     held, _own = taken()
     for i, used, total in cards_in_use(list(range(64))):
         say("  card %d: %5d of %d MiB used   %s" % (i, used, total, held.get(i, "free")))
@@ -527,6 +550,9 @@ def main(argv):
                                   "cards, for example 3, 1,2,3 or for a router 3+0,1,2")
     s.add_argument("--context", help="give the instance another context from now on: tokens for each request, for example 128k")
     s.add_argument("--parallel", type=int, help="give it another number of requests at once from now on (a router: in each engine)")
+    s.add_argument("--cpu-cores", metavar="N|all", help="give it N whole CPU cores of the NUMA node of its cards from now on, "
+                   "none that another running instance of the kit holds (for instances that share a machine); all: every "
+                   "CPU, as Strata places its threads (the default)")
     s.add_argument("--set", dest="settings", action="append", default=[], metavar="NAME=VALUE",
                    help="change an engine setting from now on, as ./kit tune does (may be given more than once)")
     s.add_argument("--restart", help="podman's restart rule: no (default), on-failure:3, unless-stopped")
@@ -555,7 +581,7 @@ def main(argv):
         return plan(a.instance, a.release)
     if a.what == "start":
         return start(a.instance, a.release, a.mock, a.replace, not a.no_wait, a.force, a.restart, a.gpus, a.context, a.parallel,
-                     a.settings)
+                     a.settings, cpu_cores=a.cpu_cores)
     if a.what == "stop":
         return stop(a.instance)
     if a.what == "delete":

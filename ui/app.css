@@ -87,6 +87,7 @@ a { color: var(--accent); }
 .row.end { justify-content: flex-end; }
 .row.cards { margin: 8px 0 10px; gap: 8px 18px; }
 .row.cards select { width: auto; max-width: 100%; }
+.row.cards input.short { width: 72px; }
 .note { color: var(--ink-2); font-size: 13px; max-width: 80ch; }
 .error-note { color: var(--critical-text); }
 

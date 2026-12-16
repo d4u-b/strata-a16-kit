@@ -1091,6 +1091,29 @@
    ]
   },
   {
+   "id": "aux_cpus",
+   "group": "onecard",
+   "name": "Helper threads off the host's core",
+   "where": {
+    "env": "STRATA_AUX_CPUS"
+   },
+   "type": "choice",
+   "what": "The engine's helper threads (the card driver's, the prompt helpers) run on the host thread's core and among the expert threads unless this moves them. auto: onto the host core's second hardware thread and onto cores no expert thread uses, never onto an expert thread's core. Nothing moves when no core is spare.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16 server. Upstream measured it on a machine with 16 expert threads: without it the host thread was interrupted 5 times as often while the expert cache changed, and its wait at each layer was 60 to 155 µs instead of 8. Worth a test when two instances share the machine, with CPU cores set for each (Serve page).",
+   "values": [
+    [
+     "auto",
+     "auto"
+    ],
+    [
+     "off",
+     "off"
+    ]
+   ]
+  },
+  {
    "id": "adapt_swaps",
    "group": "onecard",
    "name": "Experts swapped at a time",

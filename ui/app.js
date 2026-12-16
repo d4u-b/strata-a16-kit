@@ -313,7 +313,8 @@
     const what = i.layout ? 'router ' + i.layout : (i.variant || 'config');
     return [i.recipe || 'no recipe', what, i.engines + (i.engines > 1 ? ' engines' : ' engine'),
       cardsText(i), 'port ' + (i.port || '?'),
-      (i.parallel || '?') + ' at once', 'context ' + ctxK(i.context), 'release ' + (i.release || '?')].join('\u00a0\u00a0\u00b7 ');
+      (i.parallel || '?') + ' at once', 'context ' + ctxK(i.context), 'release ' + (i.release || '?'),
+      i.cpu_cores ? i.cpu_cores + ' CPU cores' : 'every CPU'].join('\u00a0\u00a0\u00b7 ');
   }
 
   function vOverview() {
@@ -372,6 +373,7 @@
         const start = () => go('serve.start', { instance: n, mock: val('s-mock-' + n), replace: val('s-replace-' + n), force: val('s-force-' + n),
           no_wait: val('s-nowait-' + n), restart: val('s-restart-' + n), release: val('s-release-' + n),
           gpus: cardSel.value === st._cards ? '' : cardSel.value,         // (what is changed here is written into the config)
+          cpu_cores: cpuIn.value === String(i.cpu_cores || '') ? '' : (cpuIn.value || 'all'),
           context: ctxSel.value === String(st._size[0]) ? '' : ctxSel.value, parallel: parSel.value === String(st._size[1]) ? '' : parSel.value });
         const ctxSel = h('select', { name: 's-ctx-' + n });
         const parSel = h('select', { name: 's-par-' + n });
@@ -392,6 +394,9 @@
           showSize();
         };
         const cardSel = h('select', { name: 's-cards-' + n });
+        const cpuIn = h('input', { type: 'number', name: 's-cpus-' + n, min: '1', max: '1024', class: 'short', placeholder: 'all',
+          value: i.cpu_cores ? String(i.cpu_cores) : '',
+          title: 'Whole CPU cores of the NUMA node of its cards, none that another running instance holds. Empty: every CPU, as Strata places its threads. From the next start.' });
         st._cards = i.cards;
         st._sel = cardSel;
         fillCards(cardSel, list(i.sizes), i.cards, n);
@@ -407,7 +412,8 @@
           line, setLine,
           h('div', { class: 'row cards' }, h('label', { class: 'row' }, h('span', { class: 'muted' }, 'Cards'), cardSel),
             h('label', { class: 'row' }, h('span', { class: 'muted' }, 'Context'), ctxSel),
-            h('label', { class: 'row' }, h('span', { class: 'muted' }, i.engines > 1 ? 'At once, each engine' : 'Requests at once'), parSel)),
+            h('label', { class: 'row' }, h('span', { class: 'muted' }, i.engines > 1 ? 'At once, each engine' : 'Requests at once'), parSel),
+            h('label', { class: 'row' }, h('span', { class: 'muted' }, 'CPU cores'), cpuIn)),
           sizeLine,
           h('div', { class: 'row' }, button('Start', start, 'primary'),
             button('Stop', () => go('serve.stop', { instance: n }, ['Stop ' + n + '?', 'Requests that are running are cut off. The config, the logs and the prepared files stay.', 'Stop it']), 'danger'),
@@ -446,7 +452,7 @@
         st._sizes(i);
         st._del.disabled = !(i.state === 'none' || i.state === 'stopped');
         st._del.title = st._del.disabled ? 'It runs. Stop it first.' : '';
-        st._runs.textContent = [i.status ? i.status + (i.runs ? ', release ' + i.runs : '') : '', nowText(i)].filter(Boolean).join('  ·  ');
+        st._runs.textContent = [i.status ? i.status + (i.runs ? ', release ' + i.runs : '') + (i.cpus ? ', CPUs ' + i.cpus : '') : '', nowText(i)].filter(Boolean).join('  ·  ');
       }
     });
 
