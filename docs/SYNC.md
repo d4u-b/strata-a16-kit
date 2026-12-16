@@ -70,6 +70,19 @@ release of the same name with other files is replaced, but not while an instance
 apply again, start it. Better: raise `"build"` in `kit.json` when you change what a release holds, so it gets a new
 name and the old one stays for going back.
 
+## When the apply says "unable to access 'https://github.com/…'"
+
+and "Errors during submodule fetch: strata". A kit from before 2026-12-16 lets git fetch Strata from GitHub when the
+file's commits move `strata/` to another release (the first time: 0.2.30 to 0.2.32). Nothing was changed. In the
+kit, once:
+
+```sh
+git config fetch.recurseSubmodules false
+./kit sync apply <the same file>
+```
+
+Strata's commits come from the file itself. The kit from 2026-12-16 on never asks the network here.
+
 ## Options
 
 | | |

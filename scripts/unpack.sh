@@ -21,7 +21,7 @@ if [ ! -d "$K/.git" ]; then
     echo "made the kit in $K"
 else
     [ -z "$(git -C "$K" status --porcelain --untracked-files=no --ignore-submodules=all)" ] || { echo "$K has changes that are not committed: commit or undo them first (git -C $K status)"; exit 1; }
-    git -C "$K" fetch -q "$B/kit.bundle" "$BRANCH"
+    git -C "$K" fetch -q --no-recurse-submodules "$B/kit.bundle" "$BRANCH"
     git -C "$K" merge -q --ff-only FETCH_HEAD || { echo "$K has commits of its own that the bundle does not have: nothing was changed. Merge by hand: git -C $K merge FETCH_HEAD"; exit 1; }
     echo "brought the kit in $K to $(git -C "$K" rev-parse --short=12 HEAD)"
 fi
@@ -38,7 +38,7 @@ if [ ! -e "$S/.git" ]; then
     git -C "$K" submodule -q init strata
     git -C "$K" submodule -q absorbgitdirs strata 2>/dev/null || true
 fi
-git -C "$S" fetch -q "$B/strata.bundle" 'refs/kit/pin:refs/kit/pin' 'refs/tags/*:refs/tags/*' 2>/dev/null || git -C "$S" fetch -q "$B/strata.bundle" 'refs/kit/pin:refs/kit/pin'
+git -C "$S" fetch -q --no-recurse-submodules "$B/strata.bundle" 'refs/kit/pin:refs/kit/pin' 'refs/tags/*:refs/tags/*' 2>/dev/null || git -C "$S" fetch -q --no-recurse-submodules "$B/strata.bundle" 'refs/kit/pin:refs/kit/pin'
 [ -z "$(git -C "$S" status --porcelain 2>/dev/null)" ] || { echo "strata/ has local changes: nothing more was done (git -C $S status)"; exit 1; }
 git -C "$S" checkout -q --detach "$PIN"
 echo "strata/ is at $(git -C "$S" describe --tags --always) ($(echo "$PIN" | cut -c1-12))"

@@ -484,7 +484,10 @@ def kit_step(folder, info, strict):
     head = git(ROOT, "rev-parse", "HEAD")
     if theirs == head:
         return False
-    run(["git", "-C", ROOT, "fetch", "-q", os.path.join(folder, "kit.bundle"), "+%s:refs/kit/incoming" % info["kit_branch"]], capture=True)
+    # --no-recurse-submodules: commits that move strata/ would make git fetch the submodule from GitHub (on-demand),
+    # which an air-gapped server cannot reach.  Strata's commits come from strata.bundle (source_step).
+    run(["git", "-C", ROOT, "fetch", "-q", "--no-recurse-submodules", os.path.join(folder, "kit.bundle"),
+         "+%s:refs/kit/incoming" % info["kit_branch"]], capture=True)
     if run(["git", "-C", ROOT, "merge-base", "--is-ancestor", theirs, head], check=False) == 0:
         say("this kit has the file's commits already, and newer ones (%s)" % head[:12])
         return False
@@ -525,8 +528,9 @@ def source_step(folder, info):
             git(sub, "remote", "set-url", "origin", git(ROOT, "config", "-f", ".gitmodules", "submodule.%s.url" % path))
             run(["git", "-C", ROOT, "submodule", "--quiet", "init", path], capture=True)
             run(["git", "-C", ROOT, "submodule", "--quiet", "absorbgitdirs", path], check=False, capture=True)
-        if run(["git", "-C", sub, "fetch", "-q", bundle, "+refs/kit/pin:refs/kit/pin", "refs/tags/*:refs/tags/*"], check=False, capture=True) is None:
-            run(["git", "-C", sub, "fetch", "-q", bundle, "+refs/kit/pin:refs/kit/pin"], capture=True)
+        if run(["git", "-C", sub, "fetch", "-q", "--no-recurse-submodules", bundle, "+refs/kit/pin:refs/kit/pin", "refs/tags/*:refs/tags/*"],
+               check=False, capture=True) is None:
+            run(["git", "-C", sub, "fetch", "-q", "--no-recurse-submodules", bundle, "+refs/kit/pin:refs/kit/pin"], capture=True)
     if not has_commit(sub, pin):
         say("note: the kit wants Strata %s. It is not here and not in this file: make a sync without --kit-only." % pin[:12])
         return
