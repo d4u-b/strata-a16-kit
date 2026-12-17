@@ -287,6 +287,7 @@
     put(ctxSel, CONTEXTS, Number(ctx), (v) => ctxK(v) + ' tokens');
     put(parSel, PARALLEL, Number(par), (v) => String(v));
   }
+  function layerTries(s, cards) { return cards === 4 ? list(s.try) : cards === 3 ? list(s.try3 || ['auto']) : ['auto']; }   // the layer lists to offer, for 4 or 3 cards
   function sizeText(recipe, size, own) {           // own: the recipe's setting for this variant or layout
     const r = list(S.recipes).find((x) => x.name === recipe);
     const m = r && r.request_memory;
@@ -836,7 +837,7 @@
       sel.onchange = () => put(sel.value);
       return sel;
     }
-    const dl = h('datalist', { id: 'dl-' + s.id }, list(s.try).map((v) => h('option', { value: v })));
+    const dl = h('datalist', { id: 'dl-' + s.id }, list(s.type === 'layers' ? layerTries(s, cards) : s.try).map((v) => h('option', { value: v })));
     const isNum = (s.type === 'int' || s.type === 'num') && !/\|/.test(cur);
     const inp = h('input', Object.assign({ type: isNum ? 'number' : 'text', value: cur, placeholder: 'not set (' + s.default + ')', list: 'dl-' + s.id }, label,
       isNum ? { min: String(s.min), max: String(s.max), step: s.type === 'int' ? '1' : 'any' } : {}));
@@ -960,7 +961,7 @@
       const s = setOf(vs.value);
       if (!s) return '';
       const now = showValue(s, rowOf(s.id).now, cardsOf());
-      const all = s.type === 'switch' ? ['on', 'off'] : s.type === 'layers' ? (cardsOf() === 4 ? s.try : ['auto']) : s.try || (s.values || []).map((v) => v[0]);
+      const all = s.type === 'switch' ? ['on', 'off'] : s.type === 'layers' ? layerTries(s, cardsOf()) : s.try || (s.values || []).map((v) => v[0]);
       return all.filter((v) => v !== rowOf(s.id).now && v !== now).join(' ');
     };
     vt.value = T.varyText || usual();

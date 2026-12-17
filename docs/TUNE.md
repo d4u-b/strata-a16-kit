@@ -68,6 +68,33 @@ helpers) off the host thread's core, onto its second hardware thread and onto a 
 an expert thread's core. An `STRATA_AUX_CPUS` list of the expert threads' second hardware threads would put them
 exactly there: Strata takes a list as given, without those CPUs taken out.
 
+What server1's facts showed on 2026-12-17 (read from the engines' start logs and /proc, not measured for speed):
+
+- `3gpu` keeps **all** its experts on its cards ("100% of the experts resident"), so its CPU expert threads have no work
+  while it answers. It needs only a few cores: its host thread, which starts the cards' work, matters most. `1gpu`
+  computes a part of every window on the CPU (about 15 of 52 ms) and is the one that gains from cores.
+- With `STRATA_POOL_CORES` set by hand, the engine no longer keeps itself on its cards' NUMA node, and `3gpu`'s host
+  thread ran on CPU 0, on the other node, with 4.4 GiB of its memory there. `--cpu-cores` keeps it on node 1.
+- `STRATA_NO_ARENA_THP=0` changes nothing on that machine: with huge pages set to "always" Strata skips the request in
+  any case, and the kernel found almost no free 2 MiB blocks on node 1 (28 in /proc/buddyinfo). Only root can change that.
+
+So a split worth a test: `3gpu` with 7 cores (the host and 6 threads), `1gpu` with 33 (the host, 31 threads and a spare).
+Restart `3gpu` first, then `1gpu` (each takes the free cores of node 1 that the other does not hold):
+
+```sh
+./kit serve start qwen4-3gpu --replace --cpu-cores 7
+./kit serve start qwen4-1gpu --replace --cpu-cores 33
+```
+
+### All 40 layers in the experts split (3 cards)
+
+The experts split copies a third of each layer's experts onto each other card. With the layers divided automatically
+(12/14/14) the last card, which also holds the output head and the draft layer, has 1.6 GiB free, and two of the three
+groups are refused there: "keep their experts on one card: not enough memory on card 2". Fewer layers on the last card
+leave room for all three. Try `layers=16/15/9`, `17/15/8` and `15/15/10` (the Tune page offers them for 3 cards) and
+read the start log: three lines `STRATA_MOE_SPLIT: ... rows identical` mean all 40 layers are split. A smaller safety
+margin in the engine (1 GiB now) would give 28 of 40 layers at 512 MiB, not 40: both refused groups need the same card.
+
 ## The speed test
 
 | Test | What it asks | What you read from it |

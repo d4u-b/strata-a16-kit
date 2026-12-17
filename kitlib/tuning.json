@@ -50,7 +50,7 @@
    "what": "How many of the model's layers each card holds, for example 12/12/12/4. The last card also holds the output head and the draft layer. Automatic: the engine divides them by memory.",
    "default": "automatic",
    "verdict": "measured",
-   "a16": "In use: 11/11/11/7, which the server's owner found faster than 12/12/12/4 on 2026-12-15 (with the direct hand-over; the figures did not reach the kit). Earlier: 12/12/12/4 against an even 10 a card, +28% with four requests and the same for one; 11/11/11/7 read long prompts about 12% faster.",
+   "a16": "In use: 11/11/11/7, which the server's owner found faster than 12/12/12/4 on 2026-12-15 (with the direct hand-over; the figures did not reach the kit). Earlier: 12/12/12/4 against an even 10 a card, +28% with four requests and the same for one; 11/11/11/7 read long prompts about 12% faster. Three cards (2026-12-17, from the 3gpu instance's start log, not measured): automatic gives 12/14/14, and the last card then has 1.6 GiB free, too little for the experts split's copies, so 26 of 40 layers keep their experts on one card. 16/15/9 should leave about 1.2 GiB or more on each card with all 40 layers split (an estimate from the log's figures): try it with 17/15/8 and 15/15/10 and look for three lines 'STRATA_MOE_SPLIT: ... rows identical' in the start log.",
    "needs": {
     "cards": 2
    },
@@ -59,6 +59,12 @@
     "11/11/11/7",
     "12/12/12/4",
     "10/11/11/8"
+   ],
+   "try3": [
+    "auto",
+    "16/15/9",
+    "17/15/8",
+    "15/15/10"
    ]
   },
   {
@@ -197,6 +203,29 @@
     "1",
     "2",
     "3"
+   ]
+  },
+  {
+   "id": "moe_split_hot",
+   "group": "cards",
+   "name": "Experts: hot ones on every card",
+   "where": {
+    "env": "STRATA_MOE_SPLIT_HOT"
+   },
+   "type": "int",
+   "what": "With the experts split on: the n hottest experts of each layer are also copied to every other card, so a window whose experts fall unevenly can give them to the least busy card. Costs memory on each card (about 100 MiB for 8 on 14 layers). Needs release 0.2.32-a16.2 or later; older engines ignore it.",
+   "default": "0 (off)",
+   "verdict": "not measured",
+   "a16": "Not measured. Written on the server (patch 0003, 2026-12-16); its copies pass the bit-for-bit check at start (3gpu, 8 and 16). Only the layers whose split fits in memory use it: free the last card first (Layers on each card).",
+   "min": 0,
+   "max": 64,
+   "needs": {
+    "cards": 2
+   },
+   "try": [
+    "0",
+    "8",
+    "16"
    ]
   },
   {

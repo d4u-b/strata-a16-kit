@@ -7,6 +7,7 @@ the same tree every time: the kit records its hash in `RELEASE.json`.
 |---|---|---|---|
 | `a16/0001-head-and-matrix-split` | the output heads and the large matrices of one request run on all cards of a layer split | `STRATA_HEAD_SPLIT`, `STRATA_DENSE_SPLIT`, `STRATA_DENSE_SPLIT_BATCH` | rounds 6 to 9 |
 | `a16/0002-expert-split-and-commit-overlap` | the experts of one request run on all cards; commits run at the same time | `STRATA_MOE_SPLIT`, `STRATA_MOE_SPLIT_BATCH`, `STRATA_MOE_SPLIT_SPARE`, `STRATA_COMMIT_OVERLAP` | round 14: one request 11% to 16% faster, same text in all 10 starts |
+| `a16/0003-hot-expert-replication` | the n hottest experts of each layer also sit on every other card, and a window whose classes fall unevenly computes those experts on the least loaded card that holds them and still fits its share | `STRATA_MOE_SPLIT_HOT` | not measured yet (added 2026-12-16; candidate release 0.2.32-a16.2) |
 | `optional/qwen4-iq3-kernel` | a change to the IQ3 kernel made on the server in round 10 (`STRATA_GU_NT512` for IQ3 types, `STRATA_DOWN_SUB16`) | `STRATA_GU_NT512`, `STRATA_DOWN_SUB16` | round 10: no gain on clean runs. Kept for the record, not applied. Written for 0.2.30: on 0.2.32 one block in `iq_kernels.cu` (`native_gu_fused_kernel`) no longer applies, and it was not moved. |
 
 The numbers and what was not tested are in [../results/RESULTS.md](../results/RESULTS.md).
@@ -52,3 +53,34 @@ A new patch: commit it on top in the work tree, add its line to `series` (the na
 The patches are also a branch on GitHub (`a16-tensor-split` in the fork). That branch and these files should hold
 the same change. After `refresh`, the work branch can be pushed there, or the fork's commits exported here with
 `git format-patch`.
+
+## 0003: hot-expert replication (2026-12-16, in the series, not measured yet)
+
+`a16/0003-hot-expert-replication.patch` adds `STRATA_MOE_SPLIT_HOT=n` (default 0: off): the n hottest experts of each
+layer also sit on every other card, and a window whose classes fall unevenly computes those experts on the least loaded
+card that holds them and still fits its share. It targets the imbalance RESULTS.md records: with random routing, 8 of
+256 experts over 4 cards, the busiest card computes 36% to 44% of the entries for 1 to 3 tokens, not 25%. The hot set is
+the slot order the profile-filled cache left the experts in; after adaptive swaps move slots the order is only a proxy.
+
+Status: in `series`. Committed on top of the 0.2.32-a16.1 work branch (commit 44cd49084), `./kit source refresh` wrote
+the file back from the commit, `./kit source apply` passes clean, and "build" is raised to 2 in `kit.json` - the
+candidate release is **0.2.32-a16.2** (tree 3674011d26cb), its q4_lite engine built here 2026-12-16 (BUILD-OK, engine
+0.1.81, `STRATA_MOE_SPLIT_HOT` confirmed in the binary). **Not measured**:
+rule 4 wants a round with sampled requests before any gain is claimed, and the running instances stay on 0.2.32-a16.1
+until such a round. Verified to pass `python tools/test_settings_register.py` in the edited tree (18/18). The extra
+copies take about `n x (1 - 1/cards) x layers x expert bytes` on each card (about 190 MiB at n=16 over a 14-layer
+stage), so the fullest cards would refuse them today: it wants the memory freed first. Probed live on the 3gpu
+instance 2026-12-16 (`STRATA_MOE_SPLIT_HOT=8` and `=16`): the accepted group (layers 26-39) stays split with "rows
+identical" - the check's bit-exactness passes at runtime - and each card's footprint grows 1430 -> 1531 -> 1615 MiB
+as the math says, while the refused groups stay refused because the copies add to the need. No speed claim: the trial
+ran contaminated; rule 4's round is still wanted.
+
+Read on the laptop 2026-12-17 (static analysis, unconfirmed on a card). The patch file came over from the server with
+the kit's own name as its author; its content is the server's, and `./kit source apply` gives the same tree
+(3674011d26cb), so the release the server built is the one this series describes.
+
+- The plan kernel never moves an expert of the owner's own class (`c != 0` comes first), so the hot copies of those
+  experts on the other cards are never read: about half of the extra memory with 3 cards, a third with 4. Skipping
+  them would save that memory; it is left as built, so that 0.2.32-a16.2 stays this tree.
+- On the 3gpu instance the refused groups are refused for memory on the last card whatever the hot count. The way to
+  room is fewer layers there (docs/TUNE.md, "All 40 layers in the experts split").

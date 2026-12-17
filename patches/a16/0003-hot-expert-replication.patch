@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: strata-a16-kit <kit@localhost>
+Date: Wed, 16 Dec 2026 14:45:40 +0000
+Subject: [PATCH] engine: the hottest experts of each layer on every other card
+ too, and uneven windows balance across the cards (STRATA_MOE_SPLIT_HOT),
+ opt-in
+
+---
+ docs/MULTI_GPU.md                           |  5 +-
+ docs/SETTINGS.md                            |  1 +
+ engine/include/strata/core/expert_split.hpp |  6 ++
+ engine/src/core/expert_split.cu             | 88 ++++++++++++++++++++-
+ terminal/data/settings-register.json        | 30 +++++++
+ 5 files changed, 125 insertions(+), 5 deletions(-)
+
+diff --git a/docs/MULTI_GPU.md b/docs/MULTI_GPU.md
+index 29db263a3..8aaf64181 100644
+--- a/docs/MULTI_GPU.md
++++ b/docs/MULTI_GPU.md
+@@ -248,7 +248,10 @@ with the times, or the reason it stays off.
+ 
+ It divides only while one request runs. `STRATA_MOE_SPLIT_BATCH=1` divides the windows of several requests too; the matrices
+ above lost speed that way. `STRATA_MOE_SPLIT_SPARE=n` sets how many results each other card may return beyond an even share
+-(default 2). What does not fit is computed by the card that runs the layer.
++(default 2). What does not fit is computed by the card that runs the layer. `STRATA_MOE_SPLIT_HOT=n` also puts the n hottest
++experts of each layer on every other card, so a window whose classes fall unevenly can compute those experts on the least
++loaded card instead of the card they belong to (default 0: off). What it gains is a measurement, not a promise: the extra
++copies take memory, and the card with the least room is the first to refuse them.
+ 
+ **Measured on:** the same 4x A16 system and model, both heads and the matrices divided in every case, sampled requests, two rounds.
+ One short request went from 55.4 and 61.8 tokens/s (two prompts) to 61.8 and 70.8, and one at about 82,000 tokens from 65.8 to 76.5.
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index 554d9c000..d3bd262b7 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -388,6 +388,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_MOE_SH9` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_MOE_SPLIT` | on / off | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_MOE_SPLIT_BATCH` | on / off | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
++| `STRATA_MOE_SPLIT_HOT` | number | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_MOE_SPLIT_SPARE` | number | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_MTP_2TIER_VOCAB` | on / off | NVIDIA and AMD | - |
+ | `STRATA_MTP_COND_GRAPH` | on / off | NVIDIA | - |
+diff --git a/engine/include/strata/core/expert_split.hpp b/engine/include/strata/core/expert_split.hpp
+index a8939790d..b95d3d924 100644
+--- a/engine/include/strata/core/expert_split.hpp
++++ b/engine/include/strata/core/expert_split.hpp
+@@ -10,6 +10,8 @@
+ //   STRATA_MOE_SPLIT=1          on, for the windows of one request
+ //   STRATA_MOE_SPLIT_BATCH=1    the windows of several requests too
+ //   STRATA_MOE_SPLIT_SPARE=n    rows each other card returns beyond an even share (default 2; the owner computes the rest)
++//   STRATA_MOE_SPLIT_HOT=n    the n hottest experts of each layer also sit on every other card (default 0: off): a window
++//                             whose classes fall unevenly moves those experts' entries to the least loaded card that fits
+ //
+ // At the start every expert's copy is checked through the kernels against the owner's slot, bit by bit, and the divided launch
+ // is timed against the whole one for 1 to 4 tokens. A token count that gains nothing stays on one card. Any difference, or a
+@@ -83,6 +85,10 @@ private:
+     std::map<int64_t, int> by_l_;
+     Table table_;
+     int n_expert_ = 0, k_ = 0, max_t_ = 0, home_ = -1, spare_ = 2;
++    int hot_n_ = 0;                      // STRATA_MOE_SPLIT_HOT: how many of the hottest experts sit on every card too
++    std::vector<std::vector<int>> hot_;  // per stage layer: those experts, hottest first
++    unsigned char* cls_d = nullptr;      // device [stage layer][expert]: the card an expert belongs to
++    unsigned char* hold_d = nullptr;     // device [stage layer][expert]: bitmask of the cards holding a copy
+     int64_t n_embd_ = 0, n_ff_ = 0;
+     cudaEvent_t in_ = nullptr;
+     int32_t* plan_ = nullptr;       // the owner's own plan
+diff --git a/engine/src/core/expert_split.cu b/engine/src/core/expert_split.cu
+index 465c9e08a..41d3e3822 100644
+--- a/engine/src/core/expert_split.cu
++++ b/engine/src/core/expert_split.cu
+@@ -32,6 +32,8 @@ struct XsPlan {
+     const unsigned long long* slot_off = nullptr;
+     long long blob = 0;
+     const unsigned long long* tab = nullptr;         // another card: its address of each expert of its class (0: none)
++    const unsigned char* cls = nullptr;              // this layer: the card each expert belongs to (null: expert % cards)
++    const unsigned char* hold = nullptr;             // this layer: bitmask of the cards holding a copy of each expert
+     int32_t* plan = nullptr;
+     int32_t* where = nullptr;                        // the owner: [other card][row] -> entry, -1 = none
+ };
+@@ -65,8 +67,17 @@ __global__ void __launch_bounds__(kM) xs_plan(const XsPlan p) {
+         if (!s_bad)
+             for (int j = 0; j < p.n; ++j) {
+                 if (s_first[j] != j) continue;
+-                int c = s_id[j] % p.cards;
+-                if (c != 0 && used[c] + s_cnt[j] > p.rows) c = 0;
++                int c = p.cls ? p.cls[s_id[j]] : s_id[j] % p.cards;
++                if (c != 0 && used[c] + s_cnt[j] > p.rows) {
++                    c = 0;   // the owner computes what does not fit
++                    if (p.hold) {   // a hot expert may sit on another card: the least loaded one that still fits
++                        const unsigned mask = p.hold[s_id[j]];
++                        int best = -1;
++                        for (int cc = 1; cc < p.cards; ++cc)
++                            if ((mask >> cc & 1u) != 0 && used[cc] + s_cnt[j] <= p.rows && (best < 0 || used[cc] < used[best])) best = cc;
++                        if (best >= 0) c = best;
++                    }
++                }
+                 s_cls[j] = c; s_grp[j] = groups[c]++; s_at[j] = used[c];
+                 used[c] += s_cnt[j];
+             }
+@@ -193,6 +204,8 @@ ExpertSplit::~ExpertSplit() {
+         if (plan_) cudaFree(plan_);
+         if (where_) cudaFree(where_);
+         if (scratch_) cudaFree(scratch_);
++        if (cls_d) cudaFree(cls_d);
++        if (hold_d) cudaFree(hold_d);
+     }
+     (void) cudaGetLastError();
+ }
+@@ -208,6 +221,7 @@ std::unique_ptr<ExpertSplit> ExpertSplit::make(std::vector<Layer> layers, const
+     d->k_ = k;
+     d->max_t_ = k > 0 ? std::min(max_t, kM / k) : 0;
+     if (const char* v = std::getenv("STRATA_MOE_SPLIT_SPARE"); v != nullptr && v[0] != '\0') d->spare_ = std::max(0, std::atoi(v));
++    if (const char* v = std::getenv("STRATA_MOE_SPLIT_HOT"); v != nullptr && v[0] != '\0') d->hot_n_ = std::max(0, std::atoi(v));
+     std::string why;
+     bool ok = false;
+     try {
+@@ -256,6 +270,24 @@ bool ExpertSplit::open(const std::vector<int>& others, std::string& why) {
+         by_l_[ly.l] = (int) i;
+     }
+ 
++    // The hot set, when asked: the hottest experts of each layer by the slot order the cache left them in (the
++    // profile-filled tier places the hottest first).  Every card derives the same set from the same table; after
++    // adaptive swaps have moved slots the order is only a proxy - the balance is a measurement, not a promise.
++    hot_.assign(layers_.size(), std::vector<int>());
++    if (hot_n_ > 0) {
++        const int want = std::min(hot_n_, n_expert_);
++        for (size_t i = 0; i < layers_.size(); ++i) {
++            std::vector<std::pair<int, int>> by_slot;
++            by_slot.reserve((size_t) n_expert_);
++            for (int e = 0; e < n_expert_; ++e) by_slot.emplace_back((int) table_.h_res[layers_[i].l * n_expert_ + e], e);
++            std::sort(by_slot.begin(), by_slot.end());
++            for (const std::pair<int, int>& se : by_slot) {
++                if ((int) hot_[i].size() >= want) break;
++                hot_[i].push_back(se.second);
++            }
++        }
++    }
++
+     {   // the copies: one block per other card, made by whoever asks first
+         static std::map<const void*, std::weak_ptr<Shared>> registry;
+         const std::lock_guard<std::mutex> lock(registry_mutex());
+@@ -268,6 +300,9 @@ bool ExpertSplit::open(const std::vector<int>& others, std::string& why) {
+                 size_t need = 0;
+                 for (const Layer& ly : layers_)
+                     for (int e = c; e < n_expert_; e += cards) need += up256(ly.L.bytes);
++                for (size_t i = 0; i < layers_.size(); ++i)
++                    for (int e : hot_[i])
++                        if (e % cards != c) need += up256(layers_[i].L.bytes);
+                 const int dev = others[(size_t) c - 1];
+                 std::vector<unsigned long long> tab(layers_.size() * (size_t) n_expert_, 0ull);
+                 Shared::Card card;
+@@ -296,6 +331,17 @@ bool ExpertSplit::open(const std::vector<int>& others, std::string& why) {
+                         tab[i * (size_t) n_expert_ + (size_t) e] = (unsigned long long) to;
+                         at += up256(layers_[i].L.bytes);
+                     }
++                for (size_t i = 0; i < layers_.size(); ++i)
++                    for (int e : hot_[i])
++                        if (e % cards != c) {
++                            const int slot = table_.h_res[layers_[i].l * n_expert_ + e];
++                            const uint8_t* from = table_.cache_base +
++                                              (table_.slot_off_h != nullptr ? (size_t) table_.slot_off_h[slot] : (size_t) slot * (size_t) table_.blob);
++                            uint8_t* to = (uint8_t*) card.base + at;
++                            ck(cudaMemcpyPeer(to, dev, from, home_, layers_[i].L.bytes), "copying a hot expert");
++                            tab[i * (size_t) n_expert_ + (size_t) e] = (unsigned long long) to;
++                            at += up256(layers_[i].L.bytes);
++                        }
+                 {
+                     const OnDev on(dev);
+                     ck(cudaMemcpy(s->cards.back().tab, tab.data(), tab.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "tables");
+@@ -307,6 +353,25 @@ bool ExpertSplit::open(const std::vector<int>& others, std::string& why) {
+         }
+     }
+ 
++    if (hot_n_ > 0) {   // the class and holder tables the plan kernel reads: a few KB, read from this card directly
++        const size_t cells = (size_t) layers_.size() * (size_t) n_expert_;
++        std::vector<unsigned char> cls(cells, 0), hold(cells, 0), is_hot(cells, 0);
++        for (size_t i = 0; i < layers_.size(); ++i)
++            for (int e : hot_[i]) is_hot[i * (size_t) n_expert_ + (size_t) e] = 1;
++        const unsigned all = (unsigned) ((1u << cards) - 1u);
++        for (size_t i = 0; i < layers_.size(); ++i)
++            for (int e = 0; e < n_expert_; ++e) {
++                const int c = e % cards;
++                cls[i * (size_t) n_expert_ + (size_t) e] = (unsigned char) c;
++                hold[i * (size_t) n_expert_ + (size_t) e] = (unsigned char) ((1u << c) | (is_hot[i * (size_t) n_expert_ + (size_t) e] ? all : 0u));
++            }
++        const OnDev on(home_);
++        ck(cudaMalloc((void**) &cls_d, cells), "tables");
++        ck(cudaMalloc((void**) &hold_d, cells), "tables");
++        ck(cudaMemcpy(cls_d, cls.data(), cells, cudaMemcpyHostToDevice), "tables");
++        ck(cudaMemcpy(hold_d, hold.data(), cells, cudaMemcpyHostToDevice), "tables");
++    }
++
+     const int cap = max_t_ * k_, rows = rows_for(max_t_);
+     const size_t block = (size_t) rows * (size_t) n_embd_ * sizeof(float);
+     const size_t scratch = native_expert_scratch_bytes(cap, n_ff_);
+@@ -347,6 +412,10 @@ void ExpertSplit::run(int li, bool divide, const int32_t* ids, const void* xq, f
+     const int rows = divide ? rows_for(n) : 0;   // 0: every expert stays with the owner
+     XsPlan pl;
+     pl.n = cap; pl.k = k_; pl.n_expert = n_expert_; pl.cards = cards; pl.rows = rows;
++    if (cls_d != nullptr) {
++        pl.cls = cls_d + (size_t) li * (size_t) n_expert_;
++        pl.hold = hold_d + (size_t) li * (size_t) n_expert_;
++    }
+     if (divide) {
+         ck(cudaEventRecord(in_, cs), "start");
+         const size_t xq_bytes = (size_t) n * (size_t) (n_embd_ / 32) * 36;
+@@ -469,6 +538,12 @@ bool ExpertSplit::check(const std::string& name, std::string& why) {
+     for (int e = 1; e < n_expert_; e += cards) one_class.push_back(e);
+     if ((int) few.size() < k_ || (int) one_class.size() < k_ || n_expert_ < cap) { why = "too few experts"; return false; }
+     for (size_t li = 0; li < layers_.size(); ++li) {
++        std::vector<int32_t> hotpool;
++        if (hot_n_ > 0) {
++            for (int e : hot_[li]) hotpool.push_back(e);
++            for (int e = 1; e < n_expert_ && (int) hotpool.size() < k_ + 1; e += cards)
++                if (std::find(hotpool.begin(), hotpool.end(), e) == hotpool.end()) hotpool.push_back(e);
++        }
+         std::vector<int32_t> order = every;   // each expert once: its copy against the owner's slot
+         for (size_t i = order.size() - 1; i > 0; --i) std::swap(order[i], order[(size_t) (next() % (uint32_t) (i + 1))]);
+         for (int at = 0; at < n_expert_; at += cap) {
+@@ -483,6 +558,10 @@ bool ExpertSplit::check(const std::string& name, std::string& why) {
+             if (!same((int) li, n, "one card's experts")) return false;
+             draw(n, every);
+             if (!same((int) li, n, "a usual routing")) return false;
++            if (!hotpool.empty()) {
++                draw(n, hotpool);
++                if (!same((int) li, n, "the hot experts")) return false;
++            }
+         }
+     }
+ 
+@@ -535,8 +614,9 @@ bool ExpertSplit::check(const std::string& name, std::string& why) {
+     for (int n = timed + 1; n <= kM; ++n) sh.divide[n] = sh.divide[timed];
+     if (!any) { why = "dividing them gains nothing; us a layer by tokens" + times; return false; }
+     sh.checked_t = max_t_;
+-    std::fprintf(stderr, "strata: STRATA_MOE_SPLIT: %s: the experts of %zu layers on %d cards, rows identical, up to %zu MiB on each other card; "
+-                         "us a layer by tokens%s\n", name.c_str(), layers_.size(), cards, sh.card_bytes >> 20, times.c_str());
++    const char* hotnote = hot_n_ > 0 ? "; the hottest experts of each layer also on every card" : "";
++    std::fprintf(stderr, "strata: STRATA_MOE_SPLIT: %s: the experts of %zu layers on %d cards, rows identical, up to %zu MiB on each other card%s; "
++                         "us a layer by tokens%s\n", name.c_str(), layers_.size(), cards, sh.card_bytes >> 20, hotnote, times.c_str());
+     return true;
+ }
+ 
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index 2a5e89d78..5514a3e62 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -48055,6 +48055,36 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_MOE_SPLIT_HOT",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/core/expert_split.cu",
++     "line": 224,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/MULTI_GPU.md:251"
++   ],
++   "status": "opt-in",
++   "owner": "core/expert_split",
++   "note": "the hottest experts of each layer also on every other card, so a window whose classes fall unevenly can move their entries to the least loaded card (default 0: off)",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_MOE_SPLIT_SPARE",
+    "backends": [
