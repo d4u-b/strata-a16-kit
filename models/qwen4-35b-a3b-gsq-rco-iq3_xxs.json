@@ -41,6 +41,26 @@
    "bytes": 902822048,
    "sha256": "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a",
    "file": "mmproj-Qwen4-35B-A3B-BF16.gguf"
+  },
+  {
+   "id": "df2_weights",
+   "path": "{models}/Qwen4/dflash2/model.safetensors",
+   "bytes": 790326352,
+   "sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+   "file": "model.safetensors",
+   "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+   "revision": "e2d573467f835d61d460885e34eb2b0fdd52f187",
+   "optional": "for DFlash2 only (Tune page: Drafter); the MTP needs it not"
+  },
+  {
+   "id": "df2_config",
+   "path": "{models}/Qwen4/dflash2/config.json",
+   "bytes": 2072,
+   "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+   "file": "config.json",
+   "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+   "revision": "e2d573467f835d61d460885e34eb2b0fdd52f187",
+   "optional": "for DFlash2 only (Tune page: Drafter); the MTP needs it not"
   }
  ],
  "prepare": [
@@ -95,6 +115,13 @@
    "tool": "uniform_profile",
    "output": "{data}/profiles/qwen4-35b-a3b-gsq-rco-iq3_xxs-uniform.bin",
    "python": "from strata_control import qwen4_family as Q; Q.write_uniform_profile(OUTPUT)"
+  },
+  {
+   "id": "dflash2",
+   "tool": "dflash2_pack",
+   "source": "{src.df2_weights}",
+   "output": "{data}/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+   "python": "import hashlib, os, sys; sys.path.insert(0, 'tools'); import dflash2_pack as D; from strata_control import drafting as R; D.pack(SOURCE, os.path.join(os.path.dirname(SOURCE), 'config.json'), OUTPUT, q4=True, q4_selector=True); h = hashlib.sha256(open(OUTPUT, 'rb').read()).hexdigest(); sys.exit('the pack is not the one Strata expects (%s, not %s)' % (h[:16], R.QWEN4_CONVERTED_SHA256[:16])) if h != R.QWEN4_CONVERTED_SHA256 else print('pack checksum as Strata pins it: ' + h[:16])"
   }
  ],
  "config_note": "Round 14's fastest setting on 4x A16 (m_fast), with layers 11/11/11/7 and the direct hand-over (STRATA_P2P_HANDOFF), which the server's owner found faster on 2026-12-15, and the dense arena (STRATA_NATIVE_DENSE_ARENA, Strata 0.2.32: round 15, 88 to 142 MiB less on each card at the same speed and text; 0.2.30 ignores it), at the owner's choice on 2026-12-16. Every A16 switch is opt-in in the engine; take a line out of env and that part runs as upstream does. Never set STRATA_VHEAD_BITPLANE=1 here (wrong text, round 9).",

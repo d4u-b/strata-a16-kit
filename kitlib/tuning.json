@@ -418,6 +418,32 @@
    ]
   },
   {
+   "id": "drafter",
+   "group": "drafts",
+   "name": "Drafter: MTP or DFlash2",
+   "where": {
+    "config": "drafting"
+   },
+   "type": "choice",
+   "what": "Which drafter guesses the next tokens. Not set (auto) is the MTP draft layer for Qwen4-35B-A3B, as up to now. dflash2 is a separate small model (RadixArk/Qwen4-35B-A3B-Dflash2) that guesses up to 6 tokens at once and needs less card memory (about 405 MiB against 804 MiB for the draft layer). It needs the file /data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack (./kit model prepare makes it from the downloaded drafter). Without that file Strata starts the MTP and says why in the log.",
+   "default": "auto",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. Upstream tested DFlash2 for Qwen4 on an RTX 3060 (the same chip family, sm_86) with mixed results. On a layer split over several cards DFlash2 drafts for one request at a time; requests served at the same time get no drafts. Compare it with the MTP in a speed test with sampling, one request and two at once.",
+   "values": [
+    [
+     "mtp",
+     "MTP draft layer"
+    ],
+    [
+     "dflash2",
+     "DFlash2"
+    ]
+   ],
+   "try": [
+    "dflash2"
+   ]
+  },
+  {
    "id": "spec",
    "group": "drafts",
    "name": "Window size (spec)",

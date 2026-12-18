@@ -307,6 +307,42 @@ def describe(p):
         say("  note: " + n)
 
 
+def carry_data(a, dest):
+    """Copy the --data files (paths under the data folder) into the sync: [{path, bytes, sha256, file}]."""
+    out = []
+    for rel in getattr(a, "data", None) or []:
+        rel = rel.strip().strip("/")
+        src = inside(data_dir(), rel)
+        if not os.path.isfile(src) or os.path.islink(src):
+            raise Stop("--data %s: no such file in the data folder (%s)" % (rel, data_dir()))
+        file = "data/" + rel
+        os.makedirs(os.path.dirname(inside(dest, file)), exist_ok=True)
+        link_or_copy(src, inside(dest, file))
+        out.append({"path": rel, "bytes": os.path.getsize(src), "sha256": sha256_file(src), "file": file})
+        say("carrying %s (%s)" % (rel, mb(os.path.getsize(src))))
+    return out
+
+
+def put_data(folder, info):
+    """Put the carried data files in place: only a file with the listed checksum; a different file there is moved aside first."""
+    for d in info.get("data") or []:
+        src, dst = inside(folder, d["file"]), inside(data_dir(), d["path"])
+        if os.path.isfile(dst) and os.path.getsize(dst) == d["bytes"] and sha256_file(dst) == d["sha256"]:
+            say("data %s is here already, the same file" % d["path"])
+            continue
+        if not os.path.isfile(src) or os.path.getsize(src) != d["bytes"] or sha256_file(src) != d["sha256"]:
+            raise Stop("data %s: the file in the sync is not the one it lists. Nothing of it was put in place." % d["path"])
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        part = dst + ".sync-part"
+        shutil.copyfile(src, part)
+        if os.path.exists(dst):
+            aside = dst + ".before-sync"
+            os.replace(dst, aside)
+            say("data %s: the file that was there is now %s" % (d["path"], os.path.basename(aside)))
+        os.replace(part, dst)
+        say("data %s is in place (%s)" % (d["path"], mb(d["bytes"])))
+
+
 def make_laptop(a):
     commit = source.pin()
     if git(ROOT, "status", "--porcelain", "--untracked-files=no"):
@@ -354,6 +390,7 @@ def make_laptop(a):
             info["images"].append({"kind": kind, "ref": ref, "id": iid, "file": "images/" + os.path.basename(arch)})
         for n, _rdir, m in p["releases"]:
             info["releases"][n] = m
+        info["data"] = carry_data(a, dest)
         if p["blobs"]:
             if not shutil.which("zstd"):
                 raise Stop("zstd is not on this machine: a sync packs the files of a release with it")
@@ -696,6 +733,7 @@ def apply_server(folder, info):
                     name, len(m["files"]), len(set(f[3] for f in m["files"]) & carried)))
         finally:
             shutil.rmtree(work, ignore_errors=True)
+    put_data(folder, info)
     log = read_json(sync_dir("applied.json"), []) or []
     log.append({"name": info["name"], "made": info["made"], "applied": now(), "kit": info["kit_commit"]})
     os.makedirs(sync_dir(), exist_ok=True)
@@ -816,6 +854,8 @@ def main(argv):
         p.add_argument("--build-image", action="store_true", help="also the build image (3 GB), for a server that compiles")
         p.add_argument("--release", action="append", metavar="NAME", help="this release instead of the current one (may be given again)")
         p.add_argument("--no-release", action="store_true", help="no release")
+        p.add_argument("--data", action="append", metavar="FILE",
+                       help="also this file of the data folder, a path under it (e.g. dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack; may be given again)")
         p.add_argument("--all-rounds", action="store_true", help="on the server: every round's results, not only the new ones")
     apl = sub.add_parser("apply", help="take a sync file made on the other machine")
     apl.add_argument("file", help="the .tar, or its unpacked folder")

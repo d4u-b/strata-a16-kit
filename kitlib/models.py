@@ -201,7 +201,10 @@ def source_rows(r, verify=False):
     for s in r["sources"]:
         path = on_host(p["{src.%s}" % s["id"]])
         if not os.path.exists(path):
-            rows.append((s, path, "MISSING", False))
+            if s.get("optional"):
+                rows.append((s, path, "not here (optional: %s)" % s["optional"], True))
+            else:
+                rows.append((s, path, "MISSING", False))
             continue
         st = os.stat(path)
         key = "%s:%d:%d" % (s.get("sha256"), st.st_size, int(st.st_mtime))
@@ -225,6 +228,12 @@ def source_rows(r, verify=False):
     return rows
 
 
+def absent_steps(r, rows):
+    """The ids of the steps that are left out: their source is an optional file that is not here."""
+    gone = set(places(r)["{src.%s}" % s["id"]] for s, _p, state, _ok in rows if state.startswith("not here (optional"))
+    return set(x["id"] for x in steps(r) if x["source"] and x["source"] in gone)
+
+
 def check(name, rel=None, verify=False):
     r = load(name)
     rdir = build.need_release(rel, r["geometry"])
@@ -238,9 +247,12 @@ def check(name, rel=None, verify=False):
         raise Stop("could not ask the release about the prepared files:\n  " + "\n  ".join(err.strip().splitlines()[-5:]))
     states = json.loads(out.strip().splitlines()[-1])
     todo = []
+    absent = absent_steps(r, rows)
     for row in states:
+        if row["state"] == "missing" and row["id"] in absent:
+            row["state"] = "missing (optional: its source file is not here)"
         say("  prepared  %-12s %-58s %s" % (row["id"], row["output"].replace(IN_DATA, "{data}"), row["state"]))
-        if row["state"] == "missing" or row["state"].startswith(("old", "made from")):
+        if (row["state"] == "missing" or row["state"].startswith(("old", "made from"))) and row["id"] not in absent:
             todo.append(row["id"])
     if bad:
         say("  -> source file(s) not right: %s. Models folder: %s" % (", ".join(bad), models_dir()))
@@ -259,11 +271,18 @@ def prepare(name, rel=None, force=False, dry=False, verify=True, only=()):
     for o in only:
         if o not in [x["id"] for x in steps(r)]:
             raise Stop("the recipe has no step %s. Steps: %s" % (o, ", ".join(x["id"] for x in steps(r))))
-    checked = set(s["id"] for s, _, st, _ in source_rows(r) if st.startswith("ok"))
+    rows = source_rows(r)
+    checked = set(s["id"] for s, _, st, _ in rows if st.startswith("ok"))
+    absent = absent_steps(r, rows)
     done = set()
     for s in steps(r):
         redo = force or s["id"] in todo or s["id"] in only or (s["source"] in [x["output"] for x in steps(r) if x["id"] in done])
         if not redo:
+            continue
+        if s["id"] in absent:
+            if s["id"] in only:
+                raise Stop("step %s needs a file that is not here: %s" % (s["id"], on_host(s["source"])))
+            say("\n== step %s left out: its source file is not here (optional)" % s["id"])
             continue
         src = need.get(s["source"])
         if src and src["id"] in bad:

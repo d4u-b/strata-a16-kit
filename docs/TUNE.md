@@ -109,8 +109,22 @@ with sampled requests, and keep what is faster:
    (10 SMs). Look at the start log for `STRATA_RTX30_Q4: device ... admitted by STRATA_RTX30_MIN_SM=10`, and
    compare the answers too. The fast mode (`STRATA_RTX30_Q4=1`) changes answers and is not offered here.
 
-DFlash2 (another drafter) needs a file the kit does not prepare yet, and with several requests at once on a
-layer split it drafts nothing in the request slots, so it is not offered for `3gpu`.
+### DFlash2, another drafter (all instances)
+
+**Drafter: MTP or DFlash2** (Drafts) chooses it. Not set is the MTP draft layer, as before: nothing changes until
+you choose DFlash2. DFlash2 is a small separate model that guesses up to 6 tokens at once. Strata starts it with
+`--draft dflash2 --spec 6 --draft-conf 0.35` and leaves the draft layer out, so it takes about 405 MiB of card
+memory where the draft layer took 804 MiB.
+
+It needs `/data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack` (222.7 MB). The laptop makes it with
+`./kit model prepare qwen4-35b-a3b-gsq-rco-iq3_xxs --step dflash2` and carries it with
+`./kit sync make --data dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack`. Without the file Strata starts the
+MTP and says why in the server log.
+
+Not measured on the A16. Upstream tested it on an RTX 3060 (sm_86, like the A16) with mixed results. On a layer
+split (2, 3 and 4 cards) it drafts for one request at a time: requests served at once get no drafts. So test it
+with one request and with two at once (`--only one,long,two`), with sampling, against the MTP of the same day.
+Look in the server log for `drafting: DFlash2 alone`.
 
 ## The speed test
 

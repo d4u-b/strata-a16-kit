@@ -8,6 +8,7 @@ There are two kinds of file. A **bundle** is everything, once. A **sync** is onl
 | `./kit sync make --full` | 574 MB | the same without the build image: everything to run, nothing to compile |
 | `./kit sync make` after a change to the kit (a recipe, a variant, the kit's code) | 0.2 MB | the kit's commits |
 | `./kit sync make` after a rebuilt engine | 58 MB | the kit's commits and the one changed engine file (128 MB before packing) |
+| `./kit sync make --data <file>` | the file's size | also a file of the data folder, a path under it; apply checks its checksum and moves a different file that is there aside (`.before-sync`) |
 | `./kit sync make` after a new Strata commit, before a build | 2.2 MB | the kit's commits and Strata's new commits (0.2.29 to 0.2.30) |
 
 All sizes were measured on the laptop with release 0.2.30-a16.1. The 3.91 GB are: build image 2.9 GB, release

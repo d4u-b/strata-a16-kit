@@ -38,6 +38,11 @@ For `qwen4-35b-a3b-gsq-rco-iq3_xxs`, from `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGU
 | `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` | 40,960,917,696 bytes | the n-gram table (`--ple-gguf`) |
 | `mmproj-Qwen4-35B-A3B-BF16.gguf` | 902,822,048 bytes | pictures |
 
+Optional, for the DFlash2 drafter only (see docs/TUNE.md), from `RadixArk/Qwen4-35B-A3B-Dflash2` at revision
+`e2d57346`, in `<KIT_MODELS>/Qwen4/dflash2/`: `model.safetensors` (790,326,352 bytes) and `config.json` (2,072
+bytes). The step `dflash2` makes the 222.7 MB pack from them and checks it against the checksum Strata pins. When
+they are not there the check says "optional" and the step is left out. The server needs only the pack, not them.
+
 Shard 2 is not read with this recipe: the BF16 table takes its place, as in the config that was measured. A shard 1
 downloaded before 2026-12-07 holds the earlier draft layer and has another size and checksum: the check says so.
 

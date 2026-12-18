@@ -435,6 +435,8 @@ def rows(c, want):
 def digest(c):
     """What of a config the engine's speed hangs on, as a short text: two configs with the same one run alike."""
     d = dict((k, c.get(k)) for k in ("args", "env", "layer_split", "mtp", "parallel", "replicas", "vram_reserve_mib"))
+    if c.get("drafting"):            # (only when set: the configs from before keep their digest)
+        d["drafting"] = c["drafting"]
     return hashlib.sha256(json.dumps(d, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
