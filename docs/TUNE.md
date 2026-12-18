@@ -109,6 +109,15 @@ with sampled requests, and keep what is faster:
    (10 SMs). Look at the start log for `STRATA_RTX30_Q4: device ... admitted by STRATA_RTX30_MIN_SM=10`, and
    compare the answers too. The fast mode (`STRATA_RTX30_Q4=1`) changes answers and is not offered here.
 
+### When the experts split is refused on 3 cards (release 0.2.33-a16.2)
+
+Each group of layers puts an equal share of its experts on each other card, plus 1 GiB of room. On 3 cards each card takes
+copies from two groups, so moving layers moves the shortfall from card to card: no layer list let all three fit
+(16/16/8 and 14/13/13 on 2026-12-17/18). **Experts: take what fits on a full card** lets a full card take only a part.
+**Experts: memory a card keeps free** lowers the room (try 768, then 512). Look in the start log for one
+`STRATA_MOE_SPLIT_FIT:` line a group (what each card took) and three `rows identical` lines, then compare speeds.
+Not measured.
+
 ### DFlash2, another drafter (all instances)
 
 **Drafter: MTP or DFlash2** (Drafts) chooses it. Not set is the MTP draft layer, as before: nothing changes until

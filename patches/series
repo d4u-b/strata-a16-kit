@@ -6,4 +6,5 @@ a16/0001-head-and-matrix-split.patch
 a16/0002-expert-split-and-commit-overlap.patch
 a16/0003-hot-expert-replication.patch
 a16/0004-rtx30-min-sm.patch
+a16/0005-moe-split-fit.patch
 optional/qwen4-iq3-kernel.diff   optional

@@ -1,6 +1,6 @@
 {
  "label": "a16",
- "build": 1,
+ "build": 2,
  "strata": {"path": "strata", "url": "https://github.com/Niko1221/Strata.git", "pin": "v0.2.33"},
  "cuda_archs": "86",
  "geometries": ["q4_lite", "flash_next"],

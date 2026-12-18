@@ -229,6 +229,44 @@
    ]
   },
   {
+   "id": "moe_split_fit",
+   "group": "cards",
+   "name": "Experts: take what fits on a full card",
+   "where": {
+    "env": "STRATA_MOE_SPLIT_FIT"
+   },
+   "type": "switch",
+   "what": "With the experts split on: a card that lacks room for its whole share takes the part that fits, the hottest experts first, and the card that runs the layer keeps the rest. Without it such a group of layers is not split at all (the note \"keep their experts on one card: not enough memory on card N\"). The start log then has one line a group: how many experts each card took. Needs release 0.2.33-a16.2 or later; older engines ignore it.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured. Written for 3gpu, where no layer list let all three groups fit (2026-12-18). A part split gains less than a whole one; compare with a speed test.",
+   "needs": {
+    "cards": 2
+   }
+  },
+  {
+   "id": "moe_split_room",
+   "group": "cards",
+   "name": "Experts: memory a card keeps free (MiB)",
+   "where": {
+    "env": "STRATA_MOE_SPLIT_ROOM"
+   },
+   "type": "int",
+   "what": "With the experts split on: how much memory each card keeps free after its copies, for what the engine sets up later. Less room leaves more for the copies. Too little and the start fails with out of memory: then set it back. Needs release 0.2.33-a16.2 or later.",
+   "default": "1024",
+   "verdict": "not measured",
+   "a16": "Not measured. The logs of 2026-12-17 show about 150 MiB taken after the copies on the last card; 512 still leaves room for that.",
+   "min": 0,
+   "max": 4096,
+   "needs": {
+    "cards": 2
+   },
+   "try": [
+    "768",
+    "512"
+   ]
+  },
+  {
    "id": "commit_overlap",
    "group": "cards",
    "name": "Commits at the same time",
