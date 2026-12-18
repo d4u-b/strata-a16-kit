@@ -119,7 +119,7 @@ index bb3c26246..29db263a3 100644
  ## Two models on two cards
  
 diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
-index 34d11dcd1..554d9c000 100644
+index 0acd3fc9d..e2e443de3 100644
 --- a/docs/SETTINGS.md
 +++ b/docs/SETTINGS.md
 @@ -59,6 +59,7 @@ Off unless you set them. The last column says where each one is described.
@@ -828,10 +828,10 @@ index 000000000..465c9e08a
 +}  // namespace strata::core
 +#endif
 diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
-index e3e572e57..deedf6828 100644
+index 2c177e579..226febd9a 100644
 --- a/engine/src/core/verify.cpp
 +++ b/engine/src/core/verify.cpp
-@@ -1775,6 +1775,43 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+@@ -1807,6 +1807,43 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
          }
          if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
      }
@@ -875,7 +875,7 @@ index e3e572e57..deedf6828 100644
      std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                   (double) count.used / 1048576.0,
                   all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
-@@ -4310,6 +4347,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -4360,6 +4397,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
              }
          };
          bool hits_in_combine = false;
@@ -889,7 +889,7 @@ index e3e572e57..deedf6828 100644
          if (ar_on()) {
              strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
              stamp(l, 19, grp);
-@@ -4341,6 +4385,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -4391,6 +4435,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                hit_scratch_, bo_ + tb * N, cs);
                      if (!ac_ran) { err = "verify: moe_ac_done refused"; return false; }
                  }
@@ -905,7 +905,7 @@ index e3e572e57..deedf6828 100644
  #endif
                  if (!ac_ran) grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
              }
-@@ -6447,7 +6500,18 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
+@@ -6497,7 +6550,18 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
      return true;
  }
  
@@ -925,7 +925,7 @@ index e3e572e57..deedf6828 100644
  void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
  
  bool Verifier::run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0, PoolMultiFn pool, void* user,
-@@ -6749,6 +6813,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
+@@ -6809,6 +6873,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
      h_commit_[0] = n_keep;
      h_commit_[1] = n_keep - 1;
      for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
@@ -933,7 +933,7 @@ index e3e572e57..deedf6828 100644
      if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
          // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
          // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
-@@ -6780,7 +6845,10 @@ bool Verifier::commit(int n_keep, std::string& err) {
+@@ -6840,7 +6905,10 @@ bool Verifier::commit(int n_keep, std::string& err) {
          // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
          // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
          // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
@@ -945,7 +945,7 @@ index e3e572e57..deedf6828 100644
              const cudaError_t se = cudaStreamSynchronize(cs_);
              if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
          } else {
-@@ -6803,7 +6871,14 @@ bool Verifier::commit(int n_keep, std::string& err) {
+@@ -6863,7 +6931,14 @@ bool Verifier::commit(int n_keep, std::string& err) {
      }
  #endif
      ms_commit += ms_since(t0);
@@ -962,10 +962,10 @@ index e3e572e57..deedf6828 100644
  
  bool Verifier::commit_deferred() const {
 diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
-index 6eecc504f..2a5e89d78 100644
+index 9add4e133..ee106a56b 100644
 --- a/terminal/data/settings-register.json
 +++ b/terminal/data/settings-register.json
-@@ -4954,6 +4954,36 @@
+@@ -4978,6 +4978,36 @@
     "retire_after": "",
     "retired_in": ""
    },
@@ -1002,7 +1002,7 @@ index 6eecc504f..2a5e89d78 100644
    {
     "name": "STRATA_COMMIT_SYNC",
     "backends": [
-@@ -7038,23 +7068,23 @@
+@@ -7062,23 +7092,23 @@
    {
     "name": "STRATA_DENSE_SPLIT",
     "backends": [
@@ -1030,7 +1030,7 @@ index 6eecc504f..2a5e89d78 100644
     "default_state": null,
     "code_default": null,
     "engine_sets": [],
-@@ -7063,7 +7093,7 @@
+@@ -7087,7 +7117,7 @@
     "launch_sets": [],
     "launch_reads": [],
     "doc_mentions": [
@@ -1039,7 +1039,7 @@ index 6eecc504f..2a5e89d78 100644
     ],
     "first_commit": "",
     "first_date": "",
-@@ -7079,17 +7109,17 @@
+@@ -7103,17 +7133,17 @@
    {
     "name": "STRATA_DENSE_SPLIT_BATCH",
     "backends": [
@@ -1060,7 +1060,7 @@ index 6eecc504f..2a5e89d78 100644
     "default_state": null,
     "code_default": null,
     "engine_sets": [],
-@@ -7098,7 +7128,9 @@
+@@ -7122,7 +7152,9 @@
     "launch_sets": [],
     "launch_reads": [],
     "doc_mentions": [
@@ -1071,7 +1071,7 @@ index 6eecc504f..2a5e89d78 100644
     ],
     "first_commit": "",
     "first_date": "",
-@@ -7114,13 +7146,13 @@
+@@ -7138,13 +7170,13 @@
    {
     "name": "STRATA_DENSE_SPLIT_VIA",
     "backends": [
@@ -1087,7 +1087,7 @@ index 6eecc504f..2a5e89d78 100644
       "fn": "getenv"
      }
     ],
-@@ -7133,7 +7165,7 @@
+@@ -7157,7 +7189,7 @@
     "launch_sets": [],
     "launch_reads": [],
     "doc_mentions": [
@@ -1096,7 +1096,7 @@ index 6eecc504f..2a5e89d78 100644
     ],
     "first_commit": "",
     "first_date": "",
-@@ -19200,17 +19232,17 @@
+@@ -19236,17 +19268,17 @@
    {
     "name": "STRATA_HEAD_SPLIT",
     "backends": [
@@ -1117,7 +1117,7 @@ index 6eecc504f..2a5e89d78 100644
     "default_state": null,
     "code_default": null,
     "engine_sets": [],
-@@ -19219,7 +19251,8 @@
+@@ -19255,7 +19287,8 @@
     "launch_sets": [],
     "launch_reads": [],
     "doc_mentions": [
@@ -1127,7 +1127,7 @@ index 6eecc504f..2a5e89d78 100644
     ],
     "first_commit": "",
     "first_date": "",
-@@ -47962,6 +47995,96 @@
+@@ -47998,6 +48031,96 @@
     "retire_after": "",
     "retired_in": ""
    },

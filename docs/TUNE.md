@@ -95,6 +95,23 @@ leave room for all three. Try `layers=16/15/9`, `17/15/8` and `15/15/10` (the Tu
 read the start log: three lines `STRATA_MOE_SPLIT: ... rows identical` mean all 40 layers are split. A smaller safety
 margin in the engine (1 GiB now) would give 28 of 40 layers at 512 MiB, not 40: both refused groups need the same card.
 
+### New with Strata 0.2.33 (release 0.2.33-a16.1)
+
+Read in its code, not measured on the A16. With none of these set, 0.2.33 runs as 0.2.32 did. Test one at a time,
+with sampled requests, and keep what is faster:
+
+1. **Which experts the card holds first** (Memory and caches): `/release/terminal/data/qwen4_strp_ranks.bin`, the
+   calibrated ranking. For `1gpu`, which keeps most experts in system memory: upstream measured +4% to +30% on a
+   12 GB card in that case. An instance's own learned ranking, `/data/profiles/<instance>-measured.bin`, is the
+   other one worth a test. For `3gpu` set it before the hot experts (patch 0003 takes them from this ranking).
+2. **RTX 30 paths, exact** with **RTX 30 paths: fewest SMs** at 10 (Attention and kernels). Upstream measured
+   +4% to +5% decode on an RTX 3090 and slower prompts on an RTX 3060; nothing on chips as small as the A16's
+   (10 SMs). Look at the start log for `STRATA_RTX30_Q4: device ... admitted by STRATA_RTX30_MIN_SM=10`, and
+   compare the answers too. The fast mode (`STRATA_RTX30_Q4=1`) changes answers and is not offered here.
+
+DFlash2 (another drafter) needs a file the kit does not prepare yet, and with several requests at once on a
+layer split it drafts nothing in the request slots, so it is not offered for `3gpu`.
+
 ## The speed test
 
 | Test | What it asks | What you read from it |

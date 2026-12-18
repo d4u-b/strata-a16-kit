@@ -8,9 +8,26 @@ the same tree every time: the kit records its hash in `RELEASE.json`.
 | `a16/0001-head-and-matrix-split` | the output heads and the large matrices of one request run on all cards of a layer split | `STRATA_HEAD_SPLIT`, `STRATA_DENSE_SPLIT`, `STRATA_DENSE_SPLIT_BATCH` | rounds 6 to 9 |
 | `a16/0002-expert-split-and-commit-overlap` | the experts of one request run on all cards; commits run at the same time | `STRATA_MOE_SPLIT`, `STRATA_MOE_SPLIT_BATCH`, `STRATA_MOE_SPLIT_SPARE`, `STRATA_COMMIT_OVERLAP` | round 14: one request 11% to 16% faster, same text in all 10 starts |
 | `a16/0003-hot-expert-replication` | the n hottest experts of each layer also sit on every other card, and a window whose classes fall unevenly computes those experts on the least loaded card that holds them and still fits its share | `STRATA_MOE_SPLIT_HOT` | not measured yet (added 2026-12-16; candidate release 0.2.32-a16.2) |
+| `a16/0004-rtx30-min-sm` | the RTX 30 (sm_86) paths of Strata 0.2.33 on cards with fewer than 14 SMs, such as the A16's 10-SM chips; on such a card the bit-plane output head stays off unless asked for | `STRATA_RTX30_MIN_SM` (with `STRATA_RTX30_Q4_EXACT=1`) | not measured (added 2026-12-18, release 0.2.33-a16.1) |
 | `optional/qwen4-iq3-kernel` | a change to the IQ3 kernel made on the server in round 10 (`STRATA_GU_NT512` for IQ3 types, `STRATA_DOWN_SUB16`) | `STRATA_GU_NT512`, `STRATA_DOWN_SUB16` | round 10: no gain on clean runs. Kept for the record, not applied. Written for 0.2.30: on 0.2.32 one block in `iq_kernels.cu` (`native_gu_fused_kernel`) no longer applies, and it was not moved. |
 
 The numbers and what was not tested are in [../results/RESULTS.md](../results/RESULTS.md).
+
+### Moved to Strata 0.2.33 (2026-12-18)
+
+0001 to 0003 applied without a conflict (only line numbers moved). What 0.2.33 brings for the A16, read in its
+code (not measured here):
+
+- the RTX 30 (sm_86) paths: kernels, serving rules, a DFlash2 memory bound, all behind `STRATA_RTX30_Q4` (fast,
+  answers may change) or `STRATA_RTX30_Q4_EXACT` (the same arithmetic). They admit a card only with 14 SMs or more;
+  an A16 chip has 10, so without 0004 they refuse it. With all of them off the engine runs as 0.2.32 did: nearly
+  every engine change of 0.2.33 is behind them.
+- exact mode switches on the bit-plane output head on a stage whose experts are all on the card (3gpu's case).
+  The bit-plane head gave wrong text on the A16 in round 9, so 0004 keeps it off on cards it admits.
+- a calibrated expert profile, `terminal/data/qwen4_strp_ranks.bin` (in the release), the same format as the kit's
+  uniform one. The Tune setting "Which experts the card holds first" chooses it.
+- DFlash2 for Qwen4 on Pascal and Volta cards. On sm_86 (the A16's family) DFlash2 was already there in 0.2.32;
+  it needs its own drafter file (RadixArk/Qwen4-35B-A3B-Dflash2, 0.79 GB download), which the kit does not prepare.
 
 ### Moved to Strata 0.2.32 (2026-12-16)
 

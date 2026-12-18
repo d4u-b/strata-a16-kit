@@ -30,7 +30,7 @@ index 29db263a3..8aaf64181 100644
  **Measured on:** the same 4x A16 system and model, both heads and the matrices divided in every case, sampled requests, two rounds.
  One short request went from 55.4 and 61.8 tokens/s (two prompts) to 61.8 and 70.8, and one at about 82,000 tokens from 65.8 to 76.5.
 diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
-index 554d9c000..d3bd262b7 100644
+index e2e443de3..742f38a1e 100644
 --- a/docs/SETTINGS.md
 +++ b/docs/SETTINGS.md
 @@ -388,6 +388,7 @@ Off unless you set them. The last column says where each one is described.
@@ -242,10 +242,10 @@ index 465c9e08a..41d3e3822 100644
  }
  
 diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
-index 2a5e89d78..5514a3e62 100644
+index ee106a56b..3efddc4d2 100644
 --- a/terminal/data/settings-register.json
 +++ b/terminal/data/settings-register.json
-@@ -48055,6 +48055,36 @@
+@@ -48091,6 +48091,36 @@
     "retire_after": "",
     "retired_in": ""
    },

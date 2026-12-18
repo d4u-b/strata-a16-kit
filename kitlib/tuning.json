@@ -360,6 +360,41 @@
    "a16": "Same text, no gain in round 10, with an engine that had the patch."
   },
   {
+   "id": "rtx30_exact",
+   "group": "kernels",
+   "name": "RTX 30 paths, exact",
+   "where": {
+    "env": "STRATA_RTX30_Q4_EXACT"
+   },
+   "type": "switch",
+   "what": "Strata 0.2.33's kernels and serving rules for sm_86 cards (the RTX 30 and A-series, the A16's chip family), in the mode that keeps the same arithmetic as without them. On the A16 it needs the next setting at 10 as well (patch 0004), or the engine refuses it with one line and runs as before.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. Upstream measured +4% to +5% decode on an RTX 3090 (82 SMs) with all experts on the card, and slower prompts on a 12 GB RTX 3060, so it switches it on itself only for one card of 20 GB or more. Each A16 chip has 10 SMs; nothing upstream measured runs on so few. Patch 0004 keeps the bit-plane output head off on such a card (it gave wrong text here in round 9). Test with sampled requests.",
+   "try": [
+    "on",
+    "off"
+   ]
+  },
+  {
+   "id": "rtx30_min_sm",
+   "group": "kernels",
+   "name": "RTX 30 paths: fewest SMs",
+   "where": {
+    "env": "STRATA_RTX30_MIN_SM"
+   },
+   "type": "int",
+   "what": "The RTX 30 paths admit a card only with this many SMs. 10 admits the A16 (patch 0004, release 0.2.33-a16.1).",
+   "default": "14",
+   "verdict": "not measured",
+   "a16": "Needed for the RTX 30 paths on the A16, which has 10 SMs a chip. Does nothing by itself.",
+   "min": 1,
+   "max": 128,
+   "try": [
+    "10"
+   ]
+  },
+  {
    "id": "mtp",
    "group": "drafts",
    "name": "Draft layer (MTP)",
@@ -954,6 +989,28 @@
    "default": "off",
    "verdict": "in use",
    "a16": "Round 15, 4 cards, Strata 0.2.32: 88 to 142 MiB less on each card, the same speed and text. In every variant of the recipe since 2026-12-16, at the server's owner's choice; with 1, 2 and 3 cards it was not measured."
+  },
+  {
+   "id": "profile",
+   "group": "memory",
+   "name": "Which experts the card holds first",
+   "where": {
+    "arg": "--expert-profile"
+   },
+   "type": "text",
+   "what": "The ranking of the experts the expert cache is filled with at the start (the adaptive cache moves them later). uniform: every expert alike, what the kit used up to 0.2.32. calibrated: Strata 0.2.33's measured ranking of Qwen4-35B-A3B's experts, in the release (needs a 0.2.33 release). An instance's own learned ranking is /data/profiles/<instance>-measured.bin, which the engine writes every 5 requests.",
+   "default": "the recipe's",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. Upstream (0.2.33) measured the calibrated ranking on a 12 GB card that keeps a part of the experts in system memory: decode +4% to +30%, answers changed at noise level. That is the case of 1gpu. An instance with all experts on its cards (3gpu) gains nothing in speed, but the hot experts (patch 0003) are taken from this ranking: with uniform they are an arbitrary set.",
+   "pattern": "/(release|data)/(?!.*\\.\\.)[A-Za-z0-9._/-]{1,200}\\.bin",
+   "required": true,
+   "needs": {
+    "arg": "--expert-profile"
+   },
+   "try": [
+    "/release/terminal/data/qwen4_strp_ranks.bin",
+    "/data/profiles/qwen4-35b-a3b-gsq-rco-iq3_xxs-uniform.bin"
+   ]
   },
   {
    "id": "prompt_cache",

@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: strata-a16-kit <kit@localhost>
+Date: Fri, 18 Dec 2026 00:15:22 +0000
+Subject: [PATCH] engine: the RTX 30 (sm_86) path on cards with fewer SMs, such
+ as the NVIDIA A16 (STRATA_RTX30_MIN_SM), opt-in
+
+The RTX 30 path admits an sm_86 card only with 14 SMs or more. The four GA107 chips of an NVIDIA A16 have 10 each,
+so STRATA_RTX30_Q4_EXACT=1 is refused there. STRATA_RTX30_MIN_SM=n lowers the floor (default 14: unchanged).
+A card admitted below 14 keeps the bit-plane LM head off unless STRATA_RTX30_Q4_VHEAD=1: the bit-plane head
+(STRATA_VHEAD_BITPLANE) gave wrong text on the A16 in an earlier round. One stderr line names such a card.
+Not measured on an A16.
+---
+ docs/SETTINGS.md                          |  1 +
+ engine/include/strata/core/rtx30_q4.hpp   | 31 ++++++++++++++++++++---
+ engine/src/core/rtx30_switch_test.cpp     |  5 ++++
+ engine/src/core/verify.cpp                |  2 +-
+ engine/src/kernels/cuda/vhead_bitplane.cu |  2 +-
+ terminal/data/settings-register.json      | 28 ++++++++++++++++++++
+ 6 files changed, 64 insertions(+), 5 deletions(-)
+
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index 742f38a1e..7b558161b 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -619,6 +619,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_ROUTE_RESIDENT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ROUTE_RESIDENT_MTP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ROUTE_TAIL_RENORM` | text | NVIDIA and AMD | - |
++| `STRATA_RTX30_MIN_SM` | number | NVIDIA | - |
+ | `STRATA_RTX30_Q4` | text | NVIDIA and AMD | - |
+ | `STRATA_RTX30_Q4_DEVHITS` | text | NVIDIA | - |
+ | `STRATA_RTX30_Q4_GDN_BV8` | text | NVIDIA and AMD | - |
+diff --git a/engine/include/strata/core/rtx30_q4.hpp b/engine/include/strata/core/rtx30_q4.hpp
+index 11fdc9e1c..35ce0932c 100644
+--- a/engine/include/strata/core/rtx30_q4.hpp
++++ b/engine/include/strata/core/rtx30_q4.hpp
+@@ -91,11 +91,25 @@ inline Rtx30Request rtx30_q4_request() {
+ 
+ /// Pure card guard (unit-tested without GPU): discrete NVIDIA Ampere GA102/GA104/GA106/GA107 (sm_86).
+ /// Excludes sm_80 (A100/A30), sm_87 (Jetson Orin integrated), sm_89 (Ada), sm_120/121 (Blackwell), Turing/Volta/Pascal.
+-inline bool rtx30_card_props_ok(int major, int minor, int integrated, uint64_t total_mem, int mp_count) {
+-    return major == 8 && minor == 6 && integrated == 0 && mp_count >= kRtx30MinSmCount &&
++inline bool rtx30_card_props_ok(int major, int minor, int integrated, uint64_t total_mem, int mp_count,
++                                int min_sm = kRtx30MinSmCount) {
++    return major == 8 && minor == 6 && integrated == 0 && mp_count >= min_sm &&
+            total_mem >= kRtx30MinVramBytes;
+ }
+ 
++/// STRATA_RTX30_MIN_SM=n (opt-in, default 14): also admit sm_86 cards with n or more SMs, such as the 10-SM GA107 chips
++/// of an NVIDIA A16.  Nothing upstream measured runs on so few SMs, so a card let in this way keeps the bit-plane LM head
++/// off unless STRATA_RTX30_Q4_VHEAD=1 (`rtx30_q4_vhead_default`).  Values below 1 or unset: the default.
++inline int rtx30_min_sm_from(const char* v) {
++    const int n = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
++    return n >= 1 ? n : kRtx30MinSmCount;
++}
++
++inline int rtx30_min_sm() {
++    static const int n = rtx30_min_sm_from(std::getenv("STRATA_RTX30_MIN_SM"));
++    return n;
++}
++
+ struct Rtx30CardInfo {
+     bool ok = false;
+     int major = 0;
+@@ -103,6 +117,7 @@ struct Rtx30CardInfo {
+     int sm_count = 0;
+     uint64_t vram_bytes = 0;
+     bool laptop = false;
++    bool below_floor = false;   // admitted only by STRATA_RTX30_MIN_SM (fewer than kRtx30MinSmCount SMs)
+ };
+ 
+ namespace rtx30_detail {
+@@ -143,12 +158,19 @@ inline Rtx30CardInfo probe_device(int dev) {
+     info.sm_count = got ? p.multiProcessorCount : 0;
+     info.vram_bytes = got ? static_cast<uint64_t>(p.totalGlobalMem) : 0ULL;
+     info.laptop = got && (icontains(p.name, "Laptop") || icontains(p.name, "Mobile") || icontains(p.name, "Max-Q"));
+-    info.ok = got && rtx30_card_props_ok(p.major, p.minor, p.integrated, info.vram_bytes, p.multiProcessorCount);
++    info.ok = got && rtx30_card_props_ok(p.major, p.minor, p.integrated, info.vram_bytes, p.multiProcessorCount, rtx30_min_sm());
++    info.below_floor = info.ok && info.sm_count < kRtx30MinSmCount;
+ 
+     int exp = 0;
+     if (state[dev].compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+         cached[dev] = info;
+         state[dev].store(2, std::memory_order_release);
++        if (info.below_floor && rtx30_q4_request().mode != 0) {
++            std::fprintf(stderr,
++                         "strata: STRATA_RTX30_Q4: device %d (%s, %d SMs) admitted by STRATA_RTX30_MIN_SM=%d, below the %d SMs "
++                         "upstream validated; the bit-plane LM head stays off (STRATA_RTX30_Q4_VHEAD=1 turns it on)\n",
++                         dev, p.name, info.sm_count, rtx30_min_sm(), kRtx30MinSmCount);
++        }
+         if (!info.ok && rtx30_q4_request().mode != 0) {
+             std::fprintf(stderr,
+                          "strata: STRATA_RTX30_Q4 refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, %s): "
+@@ -230,6 +252,9 @@ inline bool rtx30_q4_exact()         { return rtx30_q4_mode() == 1; }
+ inline bool rtx30_q4_fast(int dev)   { return rtx30_q4_mode(dev) == 2; }
+ inline bool rtx30_q4_fast()          { return rtx30_q4_mode() == 2; }
+ 
++/// The default of STRATA_RTX30_Q4_VHEAD: on, except on a card admitted only by STRATA_RTX30_MIN_SM.
++inline bool rtx30_q4_vhead_default() { return !rtx30_q4_card_info().below_floor; }
++
+ /// Gate for a bit-exact feature (runs in both exact and fast modes when active, unless killed by `sub_env=0`).
+ inline bool rtx30_q4_feature_exact(const char* sub_env, bool dflt_on = true) {
+     if (!rtx30_q4_active()) return false;
+diff --git a/engine/src/core/rtx30_switch_test.cpp b/engine/src/core/rtx30_switch_test.cpp
+index 7cd2fda46..a611326f6 100644
+--- a/engine/src/core/rtx30_switch_test.cpp
++++ b/engine/src/core/rtx30_switch_test.cpp
+@@ -59,6 +59,11 @@ int main() {
+     CHECK(!sc::rtx30_card_props_ok(7, 0, 0, 16 * GiB, 80));  // V100 sm_70
+     CHECK(!sc::rtx30_card_props_ok(8, 6, 1, 16 * GiB, 28));  // integrated sm_86 rejected
+     CHECK(!sc::rtx30_card_props_ok(8, 6, 0, 2 * GiB, 16));   // < 3 GiB rejected
++    CHECK(!sc::rtx30_card_props_ok(8, 6, 0, 15 * GiB, 10));  // NVIDIA A16 (GA107, 10 SMs): below the default floor
++    CHECK(sc::rtx30_card_props_ok(8, 6, 0, 15 * GiB, 10, 10)); // ... admitted with STRATA_RTX30_MIN_SM=10
++    CHECK(!sc::rtx30_card_props_ok(8, 9, 0, 15 * GiB, 10, 10)); // the floor never admits another architecture
++    CHECK(sc::rtx30_min_sm_from(nullptr) == 14 && sc::rtx30_min_sm_from("") == 14 && sc::rtx30_min_sm_from("0") == 14);
++    CHECK(sc::rtx30_min_sm_from("10") == 10 && sc::rtx30_min_sm_from("-3") == 14 && sc::rtx30_min_sm_from("x") == 14);
+ 
+     // --- end-to-end effective mode
+     CHECK(effective(nullptr, nullptr, 8, 6, 0, 24 * GiB, 84) == 0);
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 226febd9a..309d5b81a 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -1750,7 +1750,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+             if (all_ok) {
+                 strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
+                 if (head_ != nullptr && head_->bitplane() == nullptr &&
+-                    strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_VHEAD", true)) {
++                    strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_VHEAD", strata::core::rtx30_q4_vhead_default())) {
+                     (void) head_->ensure_bitplane(2048ull << 20);
+                 }
+             }
+diff --git a/engine/src/kernels/cuda/vhead_bitplane.cu b/engine/src/kernels/cuda/vhead_bitplane.cu
+index 0a7a730dc..36258873e 100644
+--- a/engine/src/kernels/cuda/vhead_bitplane.cu
++++ b/engine/src/kernels/cuda/vhead_bitplane.cu
+@@ -973,7 +973,7 @@ bool vhead_bitplane_enabled() {
+     // 24 GiB sm_86 cards (RTX 3090 / 3090 Ti) lazily enable via NativeHead::ensure_bitplane() only when 100% resident.
+     if (strata::core::rtx30_q4_active() &&
+         strata::core::rtx30_q4_card_info().vram_bytes >= 28ULL * strata::core::kRtx30GiB &&
+-        strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_VHEAD", true) &&
++        strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_VHEAD", strata::core::rtx30_q4_vhead_default()) &&
+         vhead_bitplane_supported()) {
+         return true;
+     }
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index 3efddc4d2..e57c25188 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -78161,6 +78161,34 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_RTX30_MIN_SM",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/include/strata/core/rtx30_q4.hpp",
++     "line": 109,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "opt-in",
++   "owner": "rtx30",
++   "note": "the fewest SMs an sm_86 card needs for the RTX 30 path (default 14); 10 admits the GA107 chips of an NVIDIA A16. A card admitted below 14 keeps the bit-plane LM head off unless STRATA_RTX30_Q4_VHEAD=1. Read only when STRATA_RTX30_Q4 or STRATA_RTX30_Q4_EXACT is set.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_RTX30_Q4",
+    "backends": [

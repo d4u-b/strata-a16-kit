@@ -138,6 +138,8 @@ def lacks(s, c, cards):
         return "only for an engine on one card"
     if need.get("parallel", 1) > int(c.get("parallel") or 1):
         return "needs %d or more requests at once" % need["parallel"]
+    if need.get("arg") and last_arg(c.get("args"), need["arg"]) is None:
+        return "only where the config has %s" % need["arg"]
     return ""
 
 
@@ -336,6 +338,8 @@ def change(c, words, want=None, rel="", force=False):
                     raise Stop("the recipe gives the engines of this router different values of %s" % name)
             else:
                 v = clean(s, text, cards)
+                if v is None and s.get("required"):
+                    raise Stop("%s needs a value (%s), or recipe for the recipe's" % (s["id"], ", ".join(s.get("try", []))))
                 if why and v is not None and not force:
                     raise Stop("%s does nothing here: %s" % (s["id"], why))
             was = value(s, c)

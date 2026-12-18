@@ -91,7 +91,7 @@ index 212d59640..bb3c26246 100644
  
  The other way to use two cards is two models, one per card, each answering on its own. In the app, turn on **Run multiple
 diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
-index 38b095e7c..34d11dcd1 100644
+index 850c0b0bf..0acd3fc9d 100644
 --- a/docs/SETTINGS.md
 +++ b/docs/SETTINGS.md
 @@ -72,6 +72,9 @@ Off unless you set them. The last column says where each one is described.
@@ -1081,10 +1081,10 @@ index 844864fed..cb680e682 100644
                      (int) nv, T, cs);
          if (argmax_rows_wanted()) {
 diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
-index ca16f2c7b..e3e572e57 100644
+index 536840f49..2c177e579 100644
 --- a/engine/src/core/verify.cpp
 +++ b/engine/src/core/verify.cpp
-@@ -1174,6 +1174,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+@@ -1196,6 +1196,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
      hits_ = hits;
      head_ = head;
      max_t_ = max_t;
@@ -1096,7 +1096,7 @@ index ca16f2c7b..e3e572e57 100644
      sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
      sampling_.temperature = 0.0f;
  #if defined(STRATA_GPU_METAL)
-@@ -1216,6 +1221,36 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+@@ -1238,6 +1243,36 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
          return false;
      }
      if (le_ < 0) le_ = g.n_layers;
@@ -1133,7 +1133,7 @@ index ca16f2c7b..e3e572e57 100644
      if (lb_ < 0 || lb_ >= le_ || le_ > g.n_layers || (lb_ > 0 && hand_in_ == nullptr) ||
          (le_ < g.n_layers && hand_out_ == nullptr)) {
          err = "verify: the stage's layer range or its hand-off buffers are wrong";
-@@ -2391,6 +2426,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2437,6 +2472,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                  native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);
              }
          };
@@ -1155,7 +1155,7 @@ index ca16f2c7b..e3e572e57 100644
          try {
              if (!is_qsa_layer(g, l)) {
                  // ======================= GDN =======================
-@@ -2408,6 +2458,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2454,6 +2504,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
  #else
                  const int64_t gi = gdn_idx[(size_t) l];
  #endif
@@ -1163,7 +1163,7 @@ index ca16f2c7b..e3e572e57 100644
                  float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                  float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                  float* qkv = qkv_L_ + (size_t) gi * MT * C;
-@@ -2419,7 +2470,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2465,7 +2516,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                  const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
                  const bool gdn_sidem = sidem && !has_gdn_l;
@@ -1172,7 +1172,7 @@ index ca16f2c7b..e3e572e57 100644
                  const bool gdn_br = br && !has_gdn_l;
                  const bool use_mk = !has_gdn_l && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                                      next_ == nullptr && !gdn_br && !gdn_sidem && !gdn_side_proj && !batch_rec_ && !self_commit &&
-@@ -2457,10 +2508,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2503,10 +2554,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                      if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                  }
                  if (!q8_attn) quant_in(xm, (int) N);
@@ -1185,7 +1185,7 @@ index ca16f2c7b..e3e572e57 100644
                      gdn_qkvz_fused = strata::kernels::dense_i8_tc_q8_multi_mmvq(
                          8, xq_, (int) N, n,
                          wqkv->native_data, qkv + (size_t) tb * C, (int) C,
-@@ -2479,7 +2531,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2525,7 +2577,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                 wqkv->native_type == 8 && wg->native_type == 8 &&
                                                 dense_i8_tc_decode_enabled();
  #else
@@ -1194,7 +1194,7 @@ index ca16f2c7b..e3e572e57 100644
                                                 n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                 wqkv->native_type == 8 && wg->native_type == 8 &&
                                                 dense_i8_tc_decode_enabled();
-@@ -2490,7 +2542,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2536,7 +2588,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
  #ifdef STRATA_WITH_LOOP
                  if (!gdn_qkvz_fused && !gdn_can_fuse_qkvz && gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
  #else
@@ -1203,7 +1203,7 @@ index ca16f2c7b..e3e572e57 100644
  #endif
                      // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                      // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
-@@ -2546,7 +2598,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2592,7 +2644,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                  strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
                  bool gdn_z_fused = false;
  #ifdef STRATA_WITH_LOOP
@@ -1212,7 +1212,7 @@ index ca16f2c7b..e3e572e57 100644
  #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                      if (!gdn_br) {
                          const DenseI8SegR97 segs[2] = {
-@@ -2560,7 +2612,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2606,7 +2658,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                  }
                  if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
  #else
@@ -1221,7 +1221,7 @@ index ca16f2c7b..e3e572e57 100644
  #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                      if (!br) {
                          const DenseI8SegR97 segs[2] = {
-@@ -2677,16 +2729,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2723,16 +2775,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               n, cs);
                  stamp(l, 4, grp);
  #ifdef STRATA_WITH_LOOP
@@ -1241,7 +1241,7 @@ index ca16f2c7b..e3e572e57 100644
  #endif
                      err = "verify: the gate projection's branch could not join";
                      return false;
-@@ -2802,7 +2854,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2848,7 +2900,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                  // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
                  if (!(batch_rec_ ? gdn_q_done : gdn_qfuse)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                  else il_ready = false;
@@ -1251,7 +1251,7 @@ index ca16f2c7b..e3e572e57 100644
  #ifdef STRATA_WITH_LOOP
                  if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
  #endif
-@@ -2870,6 +2923,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2916,6 +2969,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                      const char* e = std::getenv("STRATA_DF_QB_Q4");
                      return e == nullptr || std::atoi(e) != 0;
                  }();
@@ -1259,7 +1259,7 @@ index ca16f2c7b..e3e572e57 100644
                  const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
                  if (!q8_attn) quant_in(xm, (int) N);
                  // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
-@@ -3242,13 +3296,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -3292,13 +3346,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                  const bool q_il = side_proj && g_mmvq_il() &&
                                    strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                  auto q_chain = [&](cudaStream_t ns) -> bool {
@@ -1279,7 +1279,7 @@ index ca16f2c7b..e3e572e57 100644
  #ifdef STRATA_WITH_LOOP
                      if (has_qsa_l)
                          loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
-@@ -3293,9 +3346,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -3343,9 +3396,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                      note_prio_tail(side_, 1);
                      if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
                  }
@@ -1293,7 +1293,7 @@ index ca16f2c7b..e3e572e57 100644
                          strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                          il_ready = true;
                      }
-@@ -3319,7 +3374,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -3369,7 +3424,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
  #endif
                  if (!sidem && !qsa_idx_fused) idx_key(cs);
                  stamp(l, 7, grp);
@@ -1302,7 +1302,7 @@ index ca16f2c7b..e3e572e57 100644
                      mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                      mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                  }
-@@ -3732,7 +3787,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -3782,7 +3837,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                  }
                  stamp(l, 14, grp);
                  if (!qsa_gated_q8_done && !qsa_fused_gq) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
@@ -1312,7 +1312,7 @@ index ca16f2c7b..e3e572e57 100644
  #ifdef STRATA_WITH_LOOP
                  if (has_qsa_l)
                      loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
-@@ -4681,6 +4737,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -4731,6 +4787,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                      uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
                                                   ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                                   : nullptr;
@@ -1325,7 +1325,7 @@ index ca16f2c7b..e3e572e57 100644
                          head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                                  nf_dst, cs);
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 7cd86196e..32b969dfe 100644
+index 8430c529a..eb4c707ae 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -1,3 +1,4 @@
@@ -1333,7 +1333,7 @@ index 7cd86196e..32b969dfe 100644
  #include "strata/core/logit_bias.hpp"
  #include "strata/core/tap_plan.hpp"
  #include "../comm/split_dflash2.hpp"
-@@ -7674,6 +7675,13 @@ int main(int argc, char** argv) {
+@@ -7816,6 +7817,13 @@ int main(int argc, char** argv) {
          }
      }
      GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
@@ -1348,10 +1348,10 @@ index 7cd86196e..32b969dfe 100644
      // (stage 0 has finished the window the chain follows), not beside the last stage's window on the last card, where the two
      // streams share the card and each takes ~2x as long (stage-1 window 11 -> 25 ms, chain 7 -> 21 ms, 2x R9700).  The chain's
 diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
-index ade6a1da6..6eecc504f 100644
+index 2b4df926e..9add4e133 100644
 --- a/terminal/data/settings-register.json
 +++ b/terminal/data/settings-register.json
-@@ -7035,6 +7035,117 @@
+@@ -7059,6 +7059,117 @@
     "retire_after": "",
     "retired_in": ""
    },
@@ -1469,7 +1469,7 @@ index ade6a1da6..6eecc504f 100644
    {
     "name": "STRATA_DENSE_WIDE_MIN_N",
     "backends": [
-@@ -19086,6 +19197,41 @@
+@@ -19122,6 +19233,41 @@
     "retire_after": "",
     "retired_in": ""
    },
