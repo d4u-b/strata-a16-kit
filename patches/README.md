@@ -14,6 +14,18 @@ the same tree every time: the kit records its hash in `RELEASE.json`.
 
 The numbers and what was not tested are in [../results/RESULTS.md](../results/RESULTS.md).
 
+### Moved to Strata 0.2.36.1 (2026-12-21)
+
+All five applied without a conflict (only line numbers moved). 0.2.34 to 0.2.36.1 are mostly another model
+(NemoChonk) and AMD, Intel and Mac work. For Qwen4-35B-A3B on NVIDIA, read in the code (not measured here):
+
+- the changes to the decode path found in the diff are behind new switches (`STRATA_KQP_*`, `STRATA_REPEATABLE`) or for
+  other hardware. For the A16 configs of 2026-12-17 the server gives the engine the same arguments and environment as 0.2.33.
+- `STRATA_KQP_PARALLEL` (several requests on one card) admits an A16 chip. `STRATA_KQP_CUDA` needs 28 SMs and refuses it.
+  Upstream's server switches both on only for K-quant builds in its own wide-window packages: never for this kit's engine.
+- `STRATA_KQP_SPILL`: a card that holds a part of the experts (1gpu) keeps the hottest ones.
+- the server reads some tool calls it used to miss, and warns when a card is nearly full.
+
 ### Moved to Strata 0.2.33 (2026-12-18)
 
 0001 to 0003 applied without a conflict (only line numbers moved). What 0.2.33 brings for the A16, read in its

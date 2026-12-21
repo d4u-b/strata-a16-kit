@@ -967,6 +967,23 @@
    }
   },
   {
+   "id": "kqp_parallel",
+   "group": "several",
+   "name": "Joint path for several requests (0.2.36)",
+   "where": {
+    "env": "STRATA_KQP_PARALLEL"
+   },
+   "type": "switch",
+   "what": "Strata's newer path for several requests on one card: more work in one launch, and each request's conversation memory taken only as it grows, so more experts can stay on the card meanwhile. On is its exact mode. Needs release 0.2.36-a16.1; an older one ignores it.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. The engine's own check admits the A16's chips. Upstream switches it on by itself only in its own wide-window packages for the K-quant builds of this model; the kit's engine and IQ3_XXS are neither, so nothing is known here about speed. Compare the answers too.",
+   "needs": {
+    "one_card": true,
+    "parallel": 2
+   }
+  },
+  {
    "id": "context",
    "group": "memory",
    "name": "Context of each request",
@@ -1211,6 +1228,22 @@
     "0.2",
     "0.4"
    ]
+  },
+  {
+   "id": "kqp_spill",
+   "group": "onecard",
+   "name": "Keep the hottest experts on the card (0.2.36)",
+   "where": {
+    "env": "STRATA_KQP_SPILL"
+   },
+   "type": "switch",
+   "what": "For a card that holds only a part of the experts: starts from the calibrated ranking when the profile is the uniform one, protects the hottest experts from being swapped out, swaps faster, and fetches experts of the next layer ahead when memory is free. Needs release 0.2.36-a16.1; an older one ignores it.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. 1gpu is the case it was written for. The start log says what it did (lines with STRATA_KQP_SPILL=1). Your own values for the share of missing experts and the swaps stay in force.",
+   "needs": {
+    "one_card": true
+   }
   },
   {
    "id": "pool_workers",

@@ -42,10 +42,10 @@ index 8aaf64181..80318ab51 100644
  **Measured on:** the same 4x A16 system and model, both heads and the matrices divided in every case, sampled requests, two rounds.
  One short request went from 55.4 and 61.8 tokens/s (two prompts) to 61.8 and 70.8, and one at about 82,000 tokens from 65.8 to 76.5.
 diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
-index 7b558161b..fbf158da1 100644
+index d605fb1eb..2c5f39e4a 100644
 --- a/docs/SETTINGS.md
 +++ b/docs/SETTINGS.md
-@@ -388,7 +388,9 @@ Off unless you set them. The last column says where each one is described.
+@@ -427,7 +427,9 @@ Off unless you set them. The last column says where each one is described.
  | `STRATA_MOE_SH9` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
  | `STRATA_MOE_SPLIT` | on / off | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
  | `STRATA_MOE_SPLIT_BATCH` | on / off | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
@@ -300,10 +300,10 @@ index 41d3e3822..197e6b50d 100644
                           "us a layer by tokens%s\n", name.c_str(), layers_.size(), cards, sh.card_bytes >> 20, hotnote, times.c_str());
      return true;
 diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
-index e57c25188..69a7e4e4a 100644
+index 85058b2a8..fa0baed18 100644
 --- a/terminal/data/settings-register.json
 +++ b/terminal/data/settings-register.json
-@@ -48091,6 +48091,36 @@
+@@ -49806,6 +49806,36 @@
     "retire_after": "",
     "retired_in": ""
    },
@@ -340,7 +340,7 @@ index e57c25188..69a7e4e4a 100644
    {
     "name": "STRATA_MOE_SPLIT_HOT",
     "backends": [
-@@ -48121,6 +48151,36 @@
+@@ -49836,6 +49866,36 @@
     "retire_after": "",
     "retired_in": ""
    },
@@ -377,6 +377,3 @@ index e57c25188..69a7e4e4a 100644
    {
     "name": "STRATA_MOE_SPLIT_SPARE",
     "backends": [
--- 
-2.43.7
-

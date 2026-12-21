@@ -95,6 +95,14 @@ leave room for all three. Try `layers=16/15/9`, `17/15/8` and `15/15/10` (the Tu
 read the start log: three lines `STRATA_MOE_SPLIT: ... rows identical` mean all 40 layers are split. A smaller safety
 margin in the engine (1 GiB now) would give 28 of 40 layers at 512 MiB, not 40: both refused groups need the same card.
 
+### New with Strata 0.2.36 (release 0.2.36-a16.1)
+
+Two switches, both for one card (`1gpu`), both off, neither measured on the A16. Test them one at a time, with sampling:
+
+1. **Keep the hottest experts on the card** (One card).
+2. **Joint path for several requests** (Several requests at once): with two and three requests at once. Compare the
+   answers too.
+
 ### New with Strata 0.2.33 (release 0.2.33-a16.1)
 
 Read in its code, not measured on the A16. With none of these set, 0.2.33 runs as 0.2.32 did. Test one at a time,
