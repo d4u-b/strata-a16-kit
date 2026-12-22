@@ -450,3 +450,25 @@ at 81K and 50K tokens of context for the long talk.
   it saves memory, it was not measured faster.
 - **Four requests' text is not fixed from run to run**, on either release: `base` against `u_fast`, the same switches,
   11 of 12 on 0.2.30 and 8 of 12 on 0.2.32. One request: 9 of 9 always.
+
+## Tuning 3 cards on 0.2.37-a16.1 (`./kit speed`, 2026-12-22 and 23)
+
+One engine on 3 cards, 256K context, 3 requests at once, sampled with fixed seeds. The same settings move by about 3% from
+test to test (one request, long conversation) and by about 10% with two requests.
+
+| change | one request, tok/s | long conversation, tok/s | two requests, tok/s | text |
+|---|---|---|---|---|
+| `STRATA_HC_SOA128=1`, first test | 72.1 -> 77.6 (+8%) | 71.4 -> 79.2 (+11%) | - | other |
+| `STRATA_HC_SOA128=1`, second test | 72.5 -> 78.2 (+8%) | 72.2 -> 76.8 (+6%) | 87.8 -> 92.4 (+5%) | other |
+| `STRATA_HC_WIDE=0`, a control that does nothing here | 72.5 -> 72.6 | 72.2 -> 72.2 | 87.8 -> 87.6 | same |
+| `STRATA_GR_DOWN_NOSPILL=1` | 72.1 -> 74.5 (+3%) | 71.4 -> 75.0 (+5%) | - | other |
+| `STRATA_HC_Q8_UP_FAST=2` | 72.1 -> 75.1 (+4%) | 71.4 -> 76.0 (+6%) | - | other |
+| both of these | 72.1 -> 77.2 (+7%) | 71.4 -> 78.1 (+9%) | - | other |
+| two windows under way, draft layer on the first card | 72.1 -> 72.5 (+1%) | 71.4 -> 73.1 (+2%) | - | other |
+
+- **`STRATA_HC_SOA128` is in the 3gpu recipe.** It replaces the two kernels below it, so they are not used with it.
+- **It rounds differently in one case.** Upstream's own test (`gr_parity`, linked to this release's kernels, on one A16 chip):
+  windows of 2 to 8 tokens give the same bits as the default kernel. A window of one token differs by at most 4.8e-7.
+  The default kernel differs from itself by the same amount between a window of one token and a wider one.
+- `STRATA_SPLIT_MTP_BATCH=1`: prompts read at 2,338 and 2,417 instead of about 2,225 tok/s, decoding unchanged. In the recipe.
+- The other settings tried gave nothing or cost speed. The Tune page has each result.

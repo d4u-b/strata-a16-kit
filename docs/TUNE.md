@@ -99,10 +99,13 @@ margin in the engine (1 GiB now) would give 28 of 40 layers at 512 MiB, not 40: 
 
 0.2.37 changes the default path on the A16 (sm_86), unlike 0.2.33 and 0.2.36. Some new defaults are not bit-exact,
 so compare it with your current release the same day, with sampled requests, before you move every instance.
-Nothing below was measured on the A16. Set one at a time:
+Measured on `3gpu` (2026-12-22 and 23, results/RESULTS.md); not on the other instances. Set one at a time:
 
-1. **Expert kernel: narrow rows** (Attention and kernels), on. Upstream measured +2.3% on an RTX 3060 Ti with this
-   model file at 256K, and says the result is the same bits. The first one to try, on every instance.
+0. **Layer mixing: faster 8-bit kernel** (Attention and kernels), on. The one to try first, on every instance: +8% with one
+   request and +6% to +11% in a long conversation on `3gpu`. An answer can take another wording: a step of one token
+   rounds its last digit differently.
+1. **Expert kernel: narrow rows** (Attention and kernels), on. No gain on `3gpu`. Upstream measured +2.3% on an RTX
+   3060 Ti with this model file at 256K, and says the result is the same bits.
 2. If 0.2.37 is slower than your release, or its answers worse: turn off, one at a time, **Attention while writing:
    FP16 tensor cores**, then **Layer mixing on BF16 tensor cores**, then **Dense matrices: copy-ahead int8 kernel**.
    For prompts: **Prompt matrices in int8** and **Prompt attention: transposed int8 kernel**. Off is what 0.2.36 did.

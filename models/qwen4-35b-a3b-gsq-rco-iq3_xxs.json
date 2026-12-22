@@ -220,7 +220,7 @@
   },
   "3gpu": {
    "cards": 3,
-   "about": "3 cards, 3 requests at once, 256K context. Every A16 switch, the experts split (STRATA_MOE_SPLIT) too; the engine divides the layers (layer_split auto). No round of the kit measured it.",
+   "about": "3 cards, 3 requests at once, 256K context. Every A16 switch, the experts split (STRATA_MOE_SPLIT) too; the engine divides the layers (layer_split auto). Two switches were measured on it with 0.2.37 (2026-12-22 and 23): STRATA_HC_SOA128 (one request +8%, long +6% to +11%) and STRATA_SPLIT_MTP_BATCH (prompts read +5% to +9%).",
    "set": {
     "parallel": 3,
     "layer_split": "auto"
@@ -243,7 +243,9 @@
     "STRATA_MOE_SPLIT": "1",
     "STRATA_MOE_SPLIT_BATCH": "0",
     "STRATA_COMMIT_OVERLAP": "1",
-    "STRATA_NATIVE_DENSE_ARENA": "1"
+    "STRATA_NATIVE_DENSE_ARENA": "1",
+    "STRATA_SPLIT_MTP_BATCH": "1",
+    "STRATA_HC_SOA128": "1"
    }
   },
   "2gpu": {
