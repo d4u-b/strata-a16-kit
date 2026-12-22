@@ -14,6 +14,24 @@ the same tree every time: the kit records its hash in `RELEASE.json`.
 
 The numbers and what was not tested are in [../results/RESULTS.md](../results/RESULTS.md).
 
+### Moved to Strata 0.2.37 (2026-12-22)
+
+0.2.37 rewrote much of the Qwen4-35B-A3B engine. 0001 and 0002 needed hand merges; 0003 to 0005 applied as they were.
+Read in the code (not measured here):
+
+- 0001: upstream added fused kernels for the GDN and attention matrices (the qkv/z group, the q/k/v group). Each now
+  skips when the matrix is split over the cards (`in_split`), as the older fused kernels did; so does the GDN megakernel.
+- 0002: upstream added `STRATA_VERIFY_LAYER_AR` (kept before the experts split's start-up) and `STRATA_SPLIT_COMMIT_ASYNC`,
+  its own way for a layer split to commit without waiting. With both that and `STRATA_COMMIT_OVERLAP` set, upstream's is
+  used. Upstream's is ignored while the engine takes several requests at once; ours is not.
+- 0004 still covers every RTX 30 gate. `STRATA_KQP_CUDA` (28 SMs) and the new split top-k (68 SMs) stay refused on the A16.
+
+Not like 0.2.33 and 0.2.36: 0.2.37 changes the default path on every sm_86 card. Its sm_86 table adds 13 switches
+(`STRATA_HC_BF16TC`, `STRATA_K256_CPASYNC`, `STRATA_PF_GEMM_W8A8`, `STRATA_PA_I8_TR`, `STRATA_DQ_FAST`, `STRATA_Q8_V70`,
+`STRATA_MMVQ_IL_86Q`, `STRATA_ATTN_PF`, `STRATA_UC_SWZ`, and four that refuse a 10-SM or 16 GB chip), and the decode
+attention moves to FP16 tensor cores (`STRATA_QSA_DEC_FP16TC`). Some of them are not the same bits, so answers can
+differ from 0.2.36. The Tune page has the ones that are not bit-exact, each with its off (`=0`).
+
 ### Moved to Strata 0.2.36.1 (2026-12-21)
 
 All five applied without a conflict (only line numbers moved). 0.2.34 to 0.2.36.1 are mostly another model

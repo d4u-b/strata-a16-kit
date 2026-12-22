@@ -95,6 +95,26 @@ leave room for all three. Try `layers=16/15/9`, `17/15/8` and `15/15/10` (the Tu
 read the start log: three lines `STRATA_MOE_SPLIT: ... rows identical` mean all 40 layers are split. A smaller safety
 margin in the engine (1 GiB now) would give 28 of 40 layers at 512 MiB, not 40: both refused groups need the same card.
 
+### New with Strata 0.2.37 (release 0.2.37-a16.1)
+
+0.2.37 changes the default path on the A16 (sm_86), unlike 0.2.33 and 0.2.36. Some new defaults are not bit-exact,
+so compare it with your current release the same day, with sampled requests, before you move every instance.
+Nothing below was measured on the A16. Set one at a time:
+
+1. **Expert kernel: narrow rows** (Attention and kernels), on. Upstream measured +2.3% on an RTX 3060 Ti with this
+   model file at 256K, and says the result is the same bits. The first one to try, on every instance.
+2. If 0.2.37 is slower than your release, or its answers worse: turn off, one at a time, **Attention while writing:
+   FP16 tensor cores**, then **Layer mixing on BF16 tensor cores**, then **Dense matrices: copy-ahead int8 kernel**.
+   For prompts: **Prompt matrices in int8** and **Prompt attention: transposed int8 kernel**. Off is what 0.2.36 did.
+3. `1gpu` (One card): **Layers whose experts are all on the card skip the host**, and **Copied experts beside the card's
+   own**, each on. **Old context in system memory** and **Expert swaps without stalls** are on by default; turn them off
+   to see what they bring. The start log's `auto KV-spill` line says how much of the context stays on the card.
+4. Two or more cards with one request at a time: **Commits without waiting** (upstream's) against **Commits at the
+   same time** (the kit's). With two or more requests at once only the kit's counts.
+
+After the first start on 0.2.37 of a split instance, look in the log for `rows identical` (the split checks its own
+bits); a line saying layers "keep their experts on one card" or "stay on one card" means a split turned itself off.
+
 ### New with Strata 0.2.36 (release 0.2.36-a16.1)
 
 Two switches, both for one card (`1gpu`), both off, neither measured on the A16. Test them one at a time, with sampling:

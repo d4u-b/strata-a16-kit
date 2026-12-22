@@ -19,10 +19,10 @@ Not measured on an A16.
  6 files changed, 64 insertions(+), 5 deletions(-)
 
 diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
-index 86e368799..d605fb1eb 100644
+index e470e9bbc..140d56c89 100644
 --- a/docs/SETTINGS.md
 +++ b/docs/SETTINGS.md
-@@ -661,6 +661,7 @@ Off unless you set them. The last column says where each one is described.
+@@ -723,6 +723,7 @@ Off unless you set them. The last column says where each one is described.
  | `STRATA_ROUTE_RESIDENT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
  | `STRATA_ROUTE_RESIDENT_MTP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
  | `STRATA_ROUTE_TAIL_RENORM` | text | NVIDIA and AMD | - |
@@ -118,10 +118,10 @@ index 7cd2fda46..a611326f6 100644
      // --- end-to-end effective mode
      CHECK(effective(nullptr, nullptr, 8, 6, 0, 24 * GiB, 84) == 0);
 diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
-index 398854150..984e00284 100644
+index 9c10cd791..aa01ee8a2 100644
 --- a/engine/src/core/verify.cpp
 +++ b/engine/src/core/verify.cpp
-@@ -1783,7 +1783,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+@@ -2029,7 +2029,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
              if (all_ok) {
                  strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
                  if (head_ != nullptr && head_->bitplane() == nullptr &&
@@ -144,10 +144,10 @@ index 0f3da0e4c..fa5f98bb6 100644
          return true;
      }
 diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
-index 066c3f5cc..85058b2a8 100644
+index d1ac868cb..e27a20e99 100644
 --- a/terminal/data/settings-register.json
 +++ b/terminal/data/settings-register.json
-@@ -80228,6 +80228,34 @@
+@@ -88440,6 +88440,34 @@
     "retire_after": "",
     "retired_in": ""
    },

@@ -153,6 +153,8 @@ def sync_tree(new, dst):
             elif os.path.lexists(b):
                 os.remove(b)
             os.rename(a, b)
+            if not os.path.islink(b) and os.path.isfile(b):
+                os.utime(b, None)   # the export carries the commit's time, older than the last build's objects: make should see it
             written += 1
     for root, dirs, files in os.walk(dst, topdown=False):
         rel = os.path.relpath(root, dst)

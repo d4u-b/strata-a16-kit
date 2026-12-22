@@ -358,6 +358,22 @@
    }
   },
   {
+   "id": "split_commit_async",
+   "group": "cards",
+   "name": "Commits without waiting (upstream, 0.2.37)",
+   "where": {
+    "env": "STRATA_SPLIT_COMMIT_ASYNC"
+   },
+   "type": "switch",
+   "what": "Upstream's form of the kit's 'Commits at the same time': each card stores a window's results without the host waiting for it. The engine ignores it while it takes several requests at once (--parallel 2 or more), so with your configs it counts only where parallel is 1. With both on, this one is used. Needs release 0.2.37-a16.1; an older one ignores it.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "needs": {
+    "cards": 2
+   }
+  },
+  {
    "id": "attn_split",
    "group": "kernels",
    "name": "Split attention",
@@ -430,6 +446,74 @@
    "max": 128,
    "try": [
     "10"
+   ]
+  },
+  {
+   "id": "qsa_dec_fp16tc",
+   "group": "kernels",
+   "name": "Attention while writing: FP16 tensor cores (0.2.37)",
+   "where": {
+    "env": "STRATA_QSA_DEC_FP16TC"
+   },
+   "type": "switch",
+   "what": "On by default from Strata 0.2.37 on every sm_86 card, the A16's chip family included. Off is what 0.2.36 did. The attention over the stored context, for every written or checked token, runs on the FP16 tensor cores (int8 context only). Upstream says it is within 1e-6 of the old kernel, so not the same bits. Needs release 0.2.37-a16.1; an older one ignores it.",
+   "default": "on",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. It counts on every engine and grows with the context, so at 118K it matters most. Compare off against on with sampled requests.",
+   "try": [
+    "on",
+    "off"
+   ]
+  },
+  {
+   "id": "hc_bf16tc",
+   "group": "kernels",
+   "name": "Layer mixing on BF16 tensor cores (0.2.37)",
+   "where": {
+    "env": "STRATA_HC_BF16TC"
+   },
+   "type": "switch",
+   "what": "On by default from Strata 0.2.37 on every sm_86 card, the A16's chip family included. Off is what 0.2.36 did. The step that mixes the layers' streams runs on the BF16 tensor cores. Its own source says it is not bitwise the old result. Needs release 0.2.37-a16.1; an older one ignores it.",
+   "default": "on",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. Test with sampled requests.",
+   "try": [
+    "on",
+    "off"
+   ]
+  },
+  {
+   "id": "k256_cpasync",
+   "group": "kernels",
+   "name": "Dense matrices: copy-ahead int8 kernel (0.2.37)",
+   "where": {
+    "env": "STRATA_K256_CPASYNC"
+   },
+   "type": "switch",
+   "what": "On by default from Strata 0.2.37 on every sm_86 card, the A16's chip family included. Off is what 0.2.36 did. The Q4_K / Q5_K / IQ4_XS matrices of the attention, for windows up to 16 tokens, run in an int8 tensor-core kernel that loads its next data while it computes. Needs release 0.2.37-a16.1; an older one ignores it.",
+   "default": "on",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "try": [
+    "on",
+    "off"
+   ]
+  },
+  {
+   "id": "iq_sub64",
+   "group": "kernels",
+   "name": "Expert kernel: narrow rows (0.2.37)",
+   "where": {
+    "env": "STRATA_IQ_SUB64"
+   },
+   "type": "switch",
+   "what": "The routed experts (the i-quants of this model) are computed with 16 threads a row for gate/up and 8 for down. Only for this model's shapes. Upstream says the result is the same bits. Needs release 0.2.37-a16.1; an older one ignores it.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. Upstream measured +2.3% (164.4 to 168.2 tok/s) on an RTX 3060 Ti (sm_86, 38 SMs) with this exact model file at 256K. The A16 has 10 SMs a chip.",
+   "try": [
+    "off",
+    "on"
    ]
   },
   {
@@ -866,6 +950,40 @@
    "verdict": "risk",
    "a16": "Not measured on the A16. It costs quality: leave it off for real work.",
    "text": true
+  },
+  {
+   "id": "pf_gemm_w8a8",
+   "group": "prompt",
+   "name": "Prompt matrices in int8 (0.2.37)",
+   "where": {
+    "env": "STRATA_PF_GEMM_W8A8"
+   },
+   "type": "switch",
+   "what": "On by default from Strata 0.2.37 on every sm_86 card, the A16's chip family included. Off is what 0.2.36 did. Prompt pieces of 16 tokens or more compute the dense matrices in int8 instead of FP16. The engine's own line says it is not bit-exact. Needs release 0.2.37-a16.1; an older one ignores it.",
+   "default": "on",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. It changes how a prompt is read, so a follow-up's answer can change too. Test with sampled requests.",
+   "try": [
+    "on",
+    "off"
+   ]
+  },
+  {
+   "id": "pa_i8_tr",
+   "group": "prompt",
+   "name": "Prompt attention: transposed int8 kernel (0.2.37)",
+   "where": {
+    "env": "STRATA_PA_I8_TR"
+   },
+   "type": "switch",
+   "what": "On by default from Strata 0.2.37 on every sm_86 card, the A16's chip family included. Off is what 0.2.36 did. The attention while a prompt is read runs in a transposed int8 tensor-core kernel. No claim of the same bits. Needs release 0.2.37-a16.1; an older one ignores it.",
+   "default": "on",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "try": [
+    "on",
+    "off"
+   ]
   },
   {
    "id": "parallel",
@@ -1340,6 +1458,78 @@
     "2",
     "4",
     "8"
+   ]
+  },
+  {
+   "id": "verify_layer_ar",
+   "group": "onecard",
+   "name": "Layers whose experts are all on the card skip the host (0.2.37)",
+   "where": {
+    "env": "STRATA_VERIFY_LAYER_AR"
+   },
+   "type": "switch",
+   "what": "On a card that holds only part of the experts, a layer whose experts all happen to be on the card runs without asking the host. Upstream says the result is the same bits. Needs release 0.2.37-a16.1; an older one ignores it.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16. Its start line (STRATA_VERIFY_LAYER_AR=1) says how many layers it took.",
+   "needs": {
+    "one_card": true
+   }
+  },
+  {
+   "id": "pcie_side",
+   "group": "onecard",
+   "name": "Copied experts beside the card's own (0.2.37)",
+   "where": {
+    "env": "STRATA_PCIE_SIDE"
+   },
+   "type": "switch",
+   "what": "The experts copied over PCIe are computed on a second stream beside the ones already on the card. Needs release 0.2.37-a16.1; an older one ignores it.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "needs": {
+    "one_card": true
+   }
+  },
+  {
+   "id": "kv_auto_resident",
+   "group": "onecard",
+   "name": "Old context in system memory when the card is short",
+   "where": {
+    "env": "STRATA_KV_AUTO_RESIDENT"
+   },
+   "type": "switch",
+   "what": "On one card, the engine may keep only the last 8K to 64K tokens of each context on the card and the older ones in system memory, to leave room for experts. Off: all of the context stays on the card, as you set it. The start line 'auto KV-spill' says what it chose.",
+   "default": "on",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "needs": {
+    "one_card": true
+   },
+   "try": [
+    "on",
+    "off"
+   ]
+  },
+  {
+   "id": "adapt_zero_stall",
+   "group": "onecard",
+   "name": "Expert swaps without stalls (0.2.37)",
+   "where": {
+    "env": "STRATA_ADAPT_ZERO_STALL"
+   },
+   "type": "switch",
+   "what": "On by default from 0.2.37 for a card that holds only part of the experts: swapped-in experts land without blocking the window, and the number of swaps is smoothed. Which experts sit on the card then depends on timing, so two runs of the same request can differ a little in speed. Needs release 0.2.37-a16.1; an older one ignores it.",
+   "default": "on",
+   "verdict": "not measured",
+   "a16": "Not measured on the A16.",
+   "needs": {
+    "one_card": true
+   },
+   "try": [
+    "on",
+    "off"
    ]
   }
  ],
