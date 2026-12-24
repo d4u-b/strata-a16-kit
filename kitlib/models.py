@@ -484,9 +484,10 @@ def router_config(r, layout_name, instance, gpus):
     entries = []
     for i, (e, grp) in enumerate(zip(each, groups)):
         cache = cut_arg(e["args"], "--expert-cache")
+        words = cut_arg(e["args"], "--mtp-draft-vocab")
         cut_arg(e["args"], "--expert-profile-save")
         entry = {"gpus": [host.index(g) for g in grp],
-                 "args": (["--expert-cache", cache] if cache else []) +
+                 "args": (["--expert-cache", cache] if cache else []) + (["--mtp-draft-vocab", words] if words else []) +
                          ["--expert-profile-save", "%s/profiles/%s-r%d-measured.bin" % (IN_DATA, instance, i)]}
         own = dict(kv for kv in e.get("env", {}).items() if kv[0] not in common)
         if own:
@@ -495,7 +496,7 @@ def router_config(r, layout_name, instance, gpus):
     c["args"] = each[0]["args"]
     for e in each[1:]:
         if e["args"] != c["args"]:
-            raise Stop("the variants of layout %s differ in more than their experts cache: the kit cannot put them behind one port" % layout_name)
+            raise Stop("the variants of layout %s differ in more than their experts cache and draft words: the kit cannot put them behind one port" % layout_name)
     c["env"] = common
     c["layer_split"] = "auto"                 # every engine divides the layers over its own cards
     c["gpu"] = list(range(len(host)))

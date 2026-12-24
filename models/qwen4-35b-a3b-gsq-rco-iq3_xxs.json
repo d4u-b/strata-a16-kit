@@ -220,14 +220,15 @@
   },
   "3gpu": {
    "cards": 3,
-   "about": "3 cards, 3 requests at once, 256K context. Every A16 switch, the experts split (STRATA_MOE_SPLIT) too; the engine divides the layers (layer_split auto). Two switches were measured on it with 0.2.37 (2026-12-22 and 23): STRATA_HC_SOA128 (one request +8%, long +6% to +11%) and STRATA_SPLIT_MTP_BATCH (prompts read +5% to +9%).",
+   "about": "3 cards, 3 requests at once, 256K context. Every A16 switch, the experts split (STRATA_MOE_SPLIT) too; the engine divides the layers (layer_split auto). Three settings were measured on it with 0.2.37 (2026-12-22 to 24): STRATA_HC_SOA128 (one request +8%, long +6% to +11%), STRATA_SPLIT_MTP_BATCH (prompts read +5% to +9%) and the English list of draft words (+3%; for other languages take it out: ./kit tune INSTANCE draft_words=default).",
    "set": {
     "parallel": 3,
     "layer_split": "auto"
    },
    "args": {
     "--max-context": "262144",
-    "--expert-cache": "auto"
+    "--expert-cache": "auto",
+    "--mtp-draft-vocab": "/release/terminal/data/draft_vocab_en.bin"
    },
    "env": {
     "STRATA_NO_ARENA_THP": "1",

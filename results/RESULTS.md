@@ -451,7 +451,7 @@ at 81K and 50K tokens of context for the long talk.
 - **Four requests' text is not fixed from run to run**, on either release: `base` against `u_fast`, the same switches,
   11 of 12 on 0.2.30 and 8 of 12 on 0.2.32. One request: 9 of 9 always.
 
-## Tuning 3 cards on 0.2.37-a16.1 (`./kit speed`, 2026-12-22 and 23)
+## Tuning 3 cards on 0.2.37-a16.1 (`./kit speed`, 2026-12-22 to 24)
 
 One engine on 3 cards, 256K context, 3 requests at once, sampled with fixed seeds. The same settings move by about 3% from
 test to test (one request, long conversation) and by about 10% with two requests.
@@ -472,3 +472,24 @@ test to test (one request, long conversation) and by about 10% with two requests
   The default kernel differs from itself by the same amount between a window of one token and a wider one.
 - `STRATA_SPLIT_MTP_BATCH=1`: prompts read at 2,338 and 2,417 instead of about 2,225 tok/s, decoding unchanged. In the recipe.
 - The other settings tried gave nothing or cost speed. The Tune page has each result.
+
+With `STRATA_HC_SOA128` in the base (2026-12-24, three rounds, each against its own base):
+
+| change | one request, tok/s | long conversation, tok/s | two requests, tok/s | text |
+|---|---|---|---|---|
+| `STRATA_SM86_PERF`, `STRATA_SH_Q8_REUSE`, `STRATA_MTP_DUAL_STREAM`, `STRATA_GDN_PIPE_T8`, each alone | 79.2 -> 78.5 to 78.7 | 79.7 -> 79.4 to 79.6 | - | other |
+| all four together | 79.2 -> 78.8 (-1%) | 79.7 -> 79.9 | - | other |
+| English draft words (`--mtp-draft-vocab`, `draft_vocab_en.bin`) | 78.5 -> 80.7 (+3%) | 79.4 -> 81.4 (+3%) | - | same |
+| the same and `--mtp-q4=all` | 78.5 -> 79.6 (+1%) | 79.4 -> 81.0 (+2%) | - | other |
+| context 224K | 78.5 -> 79.2 (+1%) | 79.4 -> 80.1 (+1%) | - | same |
+| context 128K | 78.5 -> 81.7 (+4%) | 79.4 -> 82.8 (+4%) | - | same |
+| English draft words, context 176K | 78.6 -> 81.5 (+4%) | 77.1 -> 83.8 (+9%) | 92.5 -> 95.7 (+3%) | other |
+| English draft words, context 128K | 78.6 -> 84.1 (+7%) | 77.1 -> 85.0 (+10%) | 92.5 -> 96.8 (+5%) | other |
+
+- **In the 3gpu recipe: the English draft words, at 256K.** 128K is faster, but the server's owner keeps the longer context.
+- The base of the last round was low in the long conversation (77.1; the two before it 79.4 and 79.7).
+- A trial that only switched the engine's timers on said "other text" too, so that word proves nothing in the first round.
+- Only at 128K do all 40 layers share their experts. At 256K layers 12-25 stay on one card, at 224K and 176K layers 0-11.
+- **Where a step's 30.1 ms go** (long conversation, engine timers on, 2.4 tokens a step): large matrices 7.8, experts 7.5,
+  hyper-connections 3.5, drafts 3.1, shared expert 1.7, main head 1.6, the rest about 5. The three cards work in turn
+  (7.5, 9.1 and 10.0 ms), which is why each is about half busy with one request.

@@ -624,6 +624,45 @@
    ]
   },
   {
+   "id": "draft_words",
+   "group": "drafts",
+   "name": "Words the draft layer guesses from",
+   "where": {
+    "arg": "--mtp-draft-vocab"
+   },
+   "type": "choice",
+   "what": "The draft layer scores a list of words for each guess, not the model's whole vocabulary. Not set: the list for all languages (106,299 entries). A shorter list is scored faster and takes less card memory. The model checks every guess, so a word that is not in the list is still written, only without a guess: other languages get slower, not wrong.",
+   "default": "all languages",
+   "verdict": "better",
+   "a16": "3 cards, 0.2.37, 2026-12-24, the English list (40,525 entries): one request +3%, long conversation +3%, 63% of the guesses kept as before, same text. English prompts and code only; the other lists were not measured.",
+   "values": [
+    [
+     "/release/terminal/data/draft_vocab_en.bin",
+     "English and code"
+    ],
+    [
+     "/release/terminal/data/draft_vocab_latin.bin",
+     "Latin script"
+    ],
+    [
+     "/release/terminal/data/draft_vocab_fr.bin",
+     "French"
+    ],
+    [
+     "/release/terminal/data/draft_vocab_cyrillic.bin",
+     "Cyrillic script"
+    ],
+    [
+     "/release/terminal/data/draft_vocab_arabic.bin",
+     "Arabic script"
+    ]
+   ],
+   "try": [
+    "/release/terminal/data/draft_vocab_en.bin"
+   ],
+   "suggest": true
+  },
+  {
    "id": "suffix_draft",
    "group": "drafts",
    "name": "Guesses copied from the context (lookup)",
@@ -1126,7 +1165,7 @@
    "what": "Tokens one request may hold, prompt and answer together.",
    "default": "engine's choice",
    "verdict": "in use",
-   "a16": "256K was measured.",
+   "a16": "256K was measured. 3 cards, 0.2.37, 2026-12-24: 128K leaves room for the whole experts split, one request +4%, long conversation +4%, a follow-up starts after 670 instead of 732 ms. 224K: +1%. At 176K and 224K layers 0-11 still did not fit.",
    "try": [
     "65536",
     "131072",
