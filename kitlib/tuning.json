@@ -411,7 +411,7 @@
    "what": "For IQ3 experts it needs an engine built with the kit's optional patch qwen4-iq3-kernel. In another engine it does nothing for this model.",
    "default": "off",
    "verdict": "no gain",
-   "a16": "Same text, no gain in round 10, with an engine that had the patch."
+   "a16": "Same text, no gain in round 10, with an engine that had the patch. 3 cards, 0.2.37, 2026-12-24: not set, with STRATA_IQ3_SH9=1 and STRATA_MOE_SH9=0: no gain in the second and third test."
   },
   {
    "id": "rtx30_exact",
@@ -634,7 +634,7 @@
    "what": "The draft layer scores a list of words for each guess, not the model's whole vocabulary. Not set: the list for all languages (106,299 entries). A shorter list is scored faster and takes less card memory. The model checks every guess, so a word that is not in the list is still written, only without a guess: other languages get slower, not wrong.",
    "default": "all languages",
    "verdict": "better",
-   "a16": "3 cards, 0.2.37, 2026-12-24, the English list (40,525 entries): one request +3%, long conversation +3%, 63% of the guesses kept as before, same text. English prompts and code only; the other lists were not measured.",
+   "a16": "3 cards, 0.2.37, 2026-12-24, the English list (40,525 entries): one request +3%, long conversation +3%, 63% of the guesses kept as before, same text; a second test, taking it out again: -2%, -4%, two requests -4%. English prompts and code only; the other lists were not measured.",
    "values": [
     [
      "/release/terminal/data/draft_vocab_en.bin",

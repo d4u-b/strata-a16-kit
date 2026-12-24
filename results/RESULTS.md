@@ -492,6 +492,14 @@ With `STRATA_HC_SOA128` in the base (2026-12-24, three rounds, each against its 
 - Only at 128K do all 40 layers share their experts. At 256K layers 12-25 stay on one card, at 224K and 176K layers 0-11.
 - `layers=15/13/12` with `moe_split_room=768`: 78.0 -> 79.2 (+2%), 78.5 -> 79.8 (+2%), two requests 94.4 -> 94.9 (+1%), prompts
   read at 2,339 instead of 2,483 tok/s, same text. Layers 0-14 were refused instead of 12-25. Not used.
+- **The English draft words hold up**: taking them out again cost 2% with one request, 4% in the long conversation and 4% with
+  two requests (80.7 -> 78.9, 81.4 -> 78.3, 96.2 -> 92.5; one run).
+- `STRATA_IQ3_SH9=1 STRATA_MOE_SH9=0` without `STRATA_GU_NT512` (another expert kernel, same text): +3% and +4% in a first test,
+  then twice nothing (-1% and 0%) beside a control that does nothing (-1%). Not used.
+- `STRATA_BATCH_DIRECT_SLOT=1` with `STRATA_SPLIT_OWN_BUFFERS=0`, both splits also for several requests and 896 MiB of room: it
+  drops the extra conversation, every expert is shared at 256K, and one request is no faster (0%). Not used, no patch made.
+- The same settings gave 78.0 to 80.7 (one request) and 78.4 to 81.4 (long) as a first row on this day. A gain of 3% needs a
+  second test with a control such as `STRATA_HC_WIDE=0`.
 - **Where a step's 30.1 ms go** (long conversation, engine timers on, 2.4 tokens a step): large matrices 7.8, experts 7.5,
   hyper-connections 3.5, drafts 3.1, shared expert 1.7, main head 1.6, the rest about 5. The three cards work in turn
   (7.5, 9.1 and 10.0 ms), which is why each is about half busy with one request.
