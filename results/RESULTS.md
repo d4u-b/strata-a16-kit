@@ -522,3 +522,18 @@ GiB, layers 12/14/14, 14.59 GiB usable on each card:
 | **free with everything loaded** | **3.48** | **1.20** | **0.79** |
 
 The first card's weights and the "rest" row are what the log's other figures leave.
+
+## Tuning 1 card on 0.2.37-a16.1 (`./kit speed`, 2026-12-24)
+
+128K context, 3 requests at once, 2,000 of the 10,240 experts on the card, `STRATA_HC_SOA128=1` on in the base.
+
+| change | one request, tok/s | long conversation, tok/s | follow-up starts after |
+|---|---|---|---|
+| English draft words | 50.6 -> 52.6 (+4%) | 49.8 -> 52.5 (+5%) | 1,154 -> 1,148 ms |
+| `--expert-cache auto` | 50.6 -> 51.2 (+1%) | 49.8 -> 51.8 (+4%) | 1,154 -> 876 ms |
+| `--pcie-frac 0.2` | 50.6 -> 48.8 (-4%) | 49.8 -> 49.3 (-1%) | 1,154 -> 1,168 ms |
+| `STRATA_HC_WIDE=0`, a control that does nothing | 50.6 -> 51.0 (+1%) | 49.8 -> 49.7 | 1,154 -> 1,157 ms |
+
+- **`--expert-cache auto` is not safe on one card.** With the English draft words the engine ran out of memory while it answered
+  short questions, in 4 of 4 tests: alone, with `STRATA_BATCH_DIRECT_SLOT=1`, with `STRATA_SLOT_KV_ELASTIC=1` and with
+  `STRATA_VERIFY_LAYER_AR=1`. The first test in the table ended without it, so a short test does not show the danger.
