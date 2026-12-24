@@ -50,7 +50,7 @@
    "what": "How many of the model's layers each card holds, for example 12/12/12/4. The last card also holds the output head and the draft layer. Automatic: the engine divides them by memory.",
    "default": "automatic",
    "verdict": "measured",
-   "a16": "In use: 11/11/11/7, which the server's owner found faster than 12/12/12/4 on 2026-12-15 (with the direct hand-over; the figures did not reach the kit). Earlier: 12/12/12/4 against an even 10 a card, +28% with four requests and the same for one; 11/11/11/7 read long prompts about 12% faster. Three cards (2026-12-17, from the 3gpu instance's start log, not measured): automatic gives 12/14/14, and the last card then has 1.6 GiB free, too little for the experts split's copies, so 26 of 40 layers keep their experts on one card. 16/15/9 should leave about 1.2 GiB or more on each card with all 40 layers split (an estimate from the log's figures): try it with 17/15/8 and 15/15/10 and look for three lines 'STRATA_MOE_SPLIT: ... rows identical' in the start log.",
+   "a16": "In use: 11/11/11/7, which the server's owner found faster than 12/12/12/4 on 2026-12-15 (with the direct hand-over; the figures did not reach the kit). Earlier: 12/12/12/4 against an even 10 a card, +28% with four requests and the same for one; 11/11/11/7 read long prompts about 12% faster. Three cards, 0.2.37, 256K, 2026-12-24: 15/13/12 with moe_split_room 768 gave +2% with one request (noise), +1% with two, and prompts read 6% slower; layers 0-14 then kept their experts on one card. Automatic gives 12/14/14: keep it.",
    "needs": {
     "cards": 2
    },

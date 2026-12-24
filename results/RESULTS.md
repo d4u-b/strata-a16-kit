@@ -490,6 +490,27 @@ With `STRATA_HC_SOA128` in the base (2026-12-24, three rounds, each against its 
 - The base of the last round was low in the long conversation (77.1; the two before it 79.4 and 79.7).
 - A trial that only switched the engine's timers on said "other text" too, so that word proves nothing in the first round.
 - Only at 128K do all 40 layers share their experts. At 256K layers 12-25 stay on one card, at 224K and 176K layers 0-11.
+- `layers=15/13/12` with `moe_split_room=768`: 78.0 -> 79.2 (+2%), 78.5 -> 79.8 (+2%), two requests 94.4 -> 94.9 (+1%), prompts
+  read at 2,339 instead of 2,483 tok/s, same text. Layers 0-14 were refused instead of 12-25. Not used.
 - **Where a step's 30.1 ms go** (long conversation, engine timers on, 2.4 tokens a step): large matrices 7.8, experts 7.5,
   hyper-connections 3.5, drafts 3.1, shared expert 1.7, main head 1.6, the rest about 5. The three cards work in turn
   (7.5, 9.1 and 10.0 ms), which is why each is about half busy with one request.
+
+### Where the memory goes: 3 cards, 256K, 3 requests at once (start log of 0.2.37-a16.1, 2026-12-24)
+
+GiB, layers 12/14/14, 14.59 GiB usable on each card:
+
+| | first card | second card | third card |
+|---|---|---|---|
+| weights without experts | 0.81 | 0.95 | 0.90 |
+| output head | - | - | 0.39 |
+| conversations: 3 slots | 2.66 | 2.68 | 3.54 |
+| conversation of the path for a request alone | 0.96 | 0.96 | 1.25 |
+| draft layer with its state for 3 slots | - | - | 1.70 |
+| experts of the card's own layers | 2.95 | 4.12 | 4.21 |
+| buffers for reading prompts | 1.51 | 1.51 | none of its own |
+| copies of the other cards' experts | 1.40 | 2.37 | 0.98 |
+| the rest (slices of matrices and heads, work buffers) | 0.82 | 0.79 | 0.83 |
+| **free with everything loaded** | **3.48** | **1.20** | **0.79** |
+
+The first card's weights and the "rest" row are what the log's other figures leave.

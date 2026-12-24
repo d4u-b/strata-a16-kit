@@ -88,12 +88,14 @@ Restart `3gpu` first, then `1gpu` (each takes the free cores of node 1 that the 
 
 ### All 40 layers in the experts split (3 cards)
 
-The experts split copies a third of each layer's experts onto each other card. With the layers divided automatically
-(12/14/14) the last card, which also holds the output head and the draft layer, has 1.6 GiB free, and two of the three
-groups are refused there: "keep their experts on one card: not enough memory on card 2". Fewer layers on the last card
-leave room for all three. Try `layers=16/15/9`, `17/15/8` and `15/15/10` (the Tune page offers them for 3 cards) and
-read the start log: three lines `STRATA_MOE_SPLIT: ... rows identical` mean all 40 layers are split. A smaller safety
-margin in the engine (1 GiB now) would give 28 of 40 layers at 512 MiB, not 40: both refused groups need the same card.
+The experts split copies a third of each layer's experts onto each other card. At 256K with 3 requests at once there is no
+room for all of it: a group of layers then "keeps its experts on one card", which is slower for that group and harmless.
+Another division of the layers did not solve it. `layers=15/13/12 moe_split_room=768` (0.2.37, 2026-12-24) moved the refusal
+from layers 12-25 to layers 0-14: +2% with one request, prompts read 6% slower. A context of 128K fits all 40 layers (+4%).
+
+Before you divide the layers by hand, count the **conversation layers**: only every fourth layer (3, 7, 11, ... 39) stores
+the conversations, about 0.3 GiB for each 256K conversation, and the engine reserves one conversation more than `parallel`.
+results/RESULTS.md has the whole table.
 
 ### New with Strata 0.2.37 (release 0.2.37-a16.1)
 
