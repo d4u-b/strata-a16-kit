@@ -537,3 +537,7 @@ The first card's weights and the "rest" row are what the log's other figures lea
 - **`--expert-cache auto` is not safe on one card.** With the English draft words the engine ran out of memory while it answered
   short questions, in 4 of 4 tests: alone, with `STRATA_BATCH_DIRECT_SLOT=1`, with `STRATA_SLOT_KV_ELASTIC=1` and with
   `STRATA_VERIFY_LAYER_AR=1`. The first test in the table ended without it, so a short test does not show the danger.
+- **3,000 experts with `STRATA_BATCH_DIRECT_SLOT=1` and `STRATA_VERIFY_LAYER_AR=1`, English draft words: it ran, and gave one request
+  nothing more.** 52.2 tok/s (one request), 52.8 (long), 57.5 (two requests), follow-up after 1,084 ms. The English words alone gave
+  52.6 and 52.5 earlier that evening. The base with two requests was 52.1. The other rows of that test, its base too, had other
+  people's requests in them and count for nothing.
