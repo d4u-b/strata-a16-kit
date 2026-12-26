@@ -31,7 +31,8 @@ from . import serve, tune
 from .models import context_text, size_of
 
 PARTS = ("one", "long", "two")
-NAMES = {"one": "one request", "long": "long conversation", "two": "two requests"}
+ALL = PARTS + ("full",)          # full: only when asked for; it is a test of the memory and takes minutes
+NAMES = {"one": "one request", "long": "long conversation", "two": "two requests", "full": "a long conversation of every user at once"}
 
 
 def harness():
@@ -227,6 +228,38 @@ def test(c, host_cards, want, rounds=2, long_tokens=80000, run_no=0, live=None):
                 raise bad[0]
             res["two"] = round(sum(g["tokens"] for g in got) / (time.time() - t0), 1)
             say("    two requests at once      %6s tok/s together" % res["two"])
+        if "full" in want and not live:
+            users = max(1, parallel * len(c.get("replicas") or [1]))
+            chars = int(max((ctx or 32768) * 0.8 - 4000, 1000) * 4.0)
+            source = H.long_text("A") + H.long_text("B")
+            talks = [[{"role": "user", "content": "User %d, run %d. Here is source code.\n\n%s\n\nWhat does the first file do? Explain it in detail." % (
+                i + 1, run_no, (source[i * 20000:] + source[:i * 20000])[:chars])}] for i in range(users)]
+            for turn, more in enumerate(("", "Now explain the second file in the same way.", "Write a test for one function of it, with comments.")):
+                got = [None] * users
+
+                def talk(i):
+                    try:
+                        if more:
+                            talks[i].append({"role": "user", "content": more})
+                        got[i] = ask(talks[i], 500, timed=spans)
+                        talks[i].append({"role": "assistant", "content": got[i]["text"]})
+                    except Exception as e:      # noqa: BLE001  (said below)
+                        got[i] = e
+                th = [threading.Thread(target=talk, args=(i,)) for i in range(users)]
+                t0 = time.time()
+                for t in th:
+                    t.start()
+                for t in th:
+                    t.join()
+                bad = [g for g in got if isinstance(g, Exception)]
+                if bad:
+                    raise bad[0]
+                if not turn:
+                    res["full_read"] = [(g["read"] or 0) + g["cached"] for g in got]
+                res["full"] = round(sum(g["tokens"] for g in got) / (time.time() - t0), 1)
+                say("    %d long conversations at once, turn %d: all answered in %.0f s" % (users, turn + 1, time.time() - t0))
+                answers += got
+            ask(H.PROMPTS[0][1], 400, timed=spans)                   # a short question while every conversation is still kept
         offered, kept = sum(r["offered"] for r in answers), sum(r["kept"] for r in answers)
         res["kept"] = round(100.0 * kept / offered, 1) if offered else None
         res["tokens"] = sum(r["tokens"] for r in answers)
@@ -244,6 +277,9 @@ def test(c, host_cards, want, rounds=2, long_tokens=80000, run_no=0, live=None):
     mine = [str(g) for g in host_cards]
     res["busy"] = [int(round(sum(u * n for u, n in busy[k]) / max(1, sum(n for _u, n in busy[k])))) if k in busy else None for k in mine]
     res["mem_mib"] = [int(mem[k]) if k in mem else None for k in mine]
+    if "full" in res:
+        notes.append("%d long conversations at once (%s tokens): 3 turns and a short question answered, the last turn %s tok/s together; memory in use on the card(s) at most %s MiB" % (
+            len(res["full_read"]), " / ".join(str(n) for n in res["full_read"]), res["full"], " / ".join("?" if m is None else str(m) for m in res["mem_mib"])))
     total = (asking(c) or {}).get("totals", {}).get("requests")
     if others is not None and total is not None and total - others > sent[0]:
         notes.append("%d other request(s) ran during the test: the speeds are too low" % (total - others - sent[0]))
@@ -505,7 +541,8 @@ def main(argv):
     ap.add_argument("instance")
     ap.add_argument("--try", dest="tries", action="append", default=[], metavar="'NAME=VALUE ...'",
                     help="test these changes too (names: ./kit tune --list); may be given more than once. The config stays as it is")
-    ap.add_argument("--only", help="one, long, two: the tests to run, parted by commas (default: all three)")
+    ap.add_argument("--only", help="the tests to run, parted by commas: one, long, two (default: these three), and full: a long conversation "
+                                         "of every user at once, to see whether the memory holds")
     ap.add_argument("--rounds", type=int, default=2, help="how often each short question is asked (default 2)")
     ap.add_argument("--long-tokens", default="80k", help="length of the long conversation (default 80k; at most what the context holds)")
     ap.add_argument("--label", default="", help="a name for this test")
@@ -523,8 +560,8 @@ def main(argv):
     if a.forget:
         return forget(a.instance, a.forget)
     want = tuple(x.strip() for x in a.only.split(",")) if a.only else PARTS
-    if [x for x in want if x not in PARTS]:
-        raise Stop("--only takes %s" % ", ".join(PARTS))
+    if [x for x in want if x not in ALL]:
+        raise Stop("--only takes %s" % ", ".join(ALL))
     from .models import context_tokens
     if not 1 <= a.rounds <= 20:
         raise Stop("--rounds takes 1 to 20")

@@ -22,6 +22,7 @@ In a terminal:
 ./kit speed q4                                  # test it as it runs
 ./kit speed q4 --try coupled=on --try spec=4    # and with each of these changes
 ./kit speed q4 --show                           # all tests so far
+./kit speed q4 --only full                      # a long conversation of every user at once: does the memory hold?
 ./kit speed q4 --use 20261214-215230-03         # write the settings of that test into the config
 ./kit serve start q4 --replace                  # they count from the next start
 ```

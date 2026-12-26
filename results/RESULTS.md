@@ -541,3 +541,16 @@ The first card's weights and the "rest" row are what the log's other figures lea
   nothing more.** 52.2 tok/s (one request), 52.8 (long), 57.5 (two requests), follow-up after 1,084 ms. The English words alone gave
   52.6 and 52.5 earlier that evening. The base with two requests was 52.1. The other rows of that test, its base too, had other
   people's requests in them and count for nothing.
+
+A clean repeat on 2026-12-26, English draft words in the base, nobody else on the card:
+
+| change | one request, tok/s | long conversation, tok/s | two requests, tok/s | follow-up starts after |
+|---|---|---|---|---|
+| base: 2,000 experts | 53.2 | 51.2 | 51.2 | 1,168 ms |
+| 3,000 experts, `STRATA_BATCH_DIRECT_SLOT=1` | 53.3 (+0%) | 53.5 (+4%) | 57.4 (+12%) | 1,072 ms |
+| the same and `STRATA_VERIFY_LAYER_AR=1` | 53.2 (+0%) | 52.8 (+3%) | 57.9 (+13%) | 1,076 ms |
+
+- Two requests at once: 57.4 to 57.9 with the 3,000 experts in three tests on two days, 51.2 and 52.1 without them.
+- `STRATA_VERIFY_LAYER_AR=1` adds nothing.
+- Not tested yet: a long conversation of all three users at once (`./kit speed INSTANCE --only full`). Until then the 3,000
+  experts are not in the recipe.
