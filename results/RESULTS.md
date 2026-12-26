@@ -552,5 +552,6 @@ A clean repeat on 2026-12-26, English draft words in the base, nobody else on th
 
 - Two requests at once: 57.4 to 57.9 with the 3,000 experts in three tests on two days, 51.2 and 52.1 without them.
 - `STRATA_VERIFY_LAYER_AR=1` adds nothing.
-- Not tested yet: a long conversation of all three users at once (`./kit speed INSTANCE --only full`). Until then the 3,000
-  experts are not in the recipe.
+- The memory held (`./kit speed INSTANCE --only full`, 3,000 experts and the direct slot): three conversations of 93,867, 94,703
+  and 95,807 tokens at once, three turns each, then a short question. All were answered; at most 13,550 MiB of the card were in
+  use, and the last turn ran at 65.2 tok/s together. One test. The `1gpu` recipe has this setting now.

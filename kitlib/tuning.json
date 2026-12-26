@@ -1354,8 +1354,8 @@
    "type": "text",
    "what": "How many of the 10,240 experts (about 1.13 MiB each) lie on the card; the rest is computed from system memory. Automatic: as many as fit.",
    "default": "automatic",
-   "verdict": "worse",
-   "a16": "With 2000 (about 2.2 GiB) the server reports 53 tok/s. Automatic, 0.2.37, 128K, 3 requests, 2026-12-24: do not use it. One test of one request and a long conversation ended (+1% and +4%), then the engine ran out of memory while answering in 4 of 4 tests with the English draft words. Raise the number in steps instead.",
+   "verdict": "better",
+   "a16": "3000 together with STRATA_BATCH_DIRECT_SLOT=1 (it leaves out one conversation and so makes the room), 128K, 3 requests, 0.2.37, 2026-12-26, against 2000: two requests +12%, one request the same, three long conversations at once held. 3000 without that switch was not tested. Automatic: do not use it, the engine ran out of memory while answering in 4 of 4 tests with the English draft words.",
    "needs": {
     "one_card": true
    },
@@ -1363,7 +1363,7 @@
    "per_engine": true,
    "try": [
     "2000",
-    "2300"
+    "3000"
    ]
   },
   {

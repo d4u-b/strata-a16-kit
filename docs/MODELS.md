@@ -152,7 +152,7 @@ A recipe can hold several settings of the same model. `./kit model list` shows t
 | `4gpu` (default) | 4 | 4 | 256K | every A16 switch, the direct hand-over, layers 11 / 11 / 11 / 7 | round 14 (`m_fast`, then with 12 / 12 / 12 / 4); the two changes by the owner's speed test, 2026-12-15 |
 | `3gpu` | 3 | 3 | 256K | every A16 switch; the engine divides the layers | no round; see below |
 | `2gpu` | 2 | 3 | 256K | the same switches as `3gpu` | no |
-| `1gpu` | 1 | 3 | 128K | 2,000 of the 10,240 experts on the card (about 2.2 GiB), the rest computed from system memory; the switches of the server's own 1-card config | 53 tok/s decode, 829 tok/s prefill, reported by the server's owner; no round |
+| `1gpu` | 1 | 3 | 128K | 3,000 of the 10,240 experts on the card (about 3.3 GiB), the rest computed from system memory; no extra conversation (`STRATA_BATCH_DIRECT_SLOT`); English draft words | 53 tok/s with one request, 57 with two (0.2.37, 2026-12-26) |
 
 ```sh
 ./kit model config qwen4-35b-a3b-gsq-rco-iq3_xxs --instance q3 --variant 3gpu --port 8087

@@ -279,7 +279,7 @@
   },
   "1gpu": {
    "cards": 1,
-   "about": "1 card, 3 requests at once, 128K context, 2,000 of the 10,240 experts on the card (about 2.2 GiB) and the rest computed from system memory. The switches are those of the server's own 1-card config, which its owner reports at 53 tok/s decode and 829 tok/s prefill (2026-12-14); no round of the kit measured it. By the engine's code two of them change the work of one card: STRATA_QSA_SPLIT_ATTN and STRATA_TOPK_SPLIT. The head, matrix and expert splits divide work over the cards of one engine and do nothing here.",
+   "about": "1 card, 3 requests at once, 128K context, 3,000 of the 10,240 experts on the card (about 3.3 GiB) and the rest computed from system memory. STRATA_BATCH_DIRECT_SLOT leaves out the engine's extra conversation, which makes the room for them. Measured with 0.2.37 on 2026-12-26 against 2,000 experts: two requests +12%, one request the same (53 tok/s), and three conversations of 94,000 tokens at once held in memory (13,550 MiB in use at most). STRATA_HC_SOA128 was on in all of these tests; on one card it was not measured by itself. The English list of draft words gave +4% (for other languages take it out: ./kit tune INSTANCE draft_words=default). The other switches are those of the server's own 1-card config. The head, matrix and expert splits divide work over the cards of one engine and do nothing here.",
    "set": {
     "parallel": 3,
     "port": 8088
@@ -289,7 +289,8 @@
    ],
    "args": {
     "--max-context": "131072",
-    "--expert-cache": "2000"
+    "--expert-cache": "3000",
+    "--mtp-draft-vocab": "/release/terminal/data/draft_vocab_en.bin"
    },
    "env": {
     "STRATA_NO_ARENA_THP": "1",
@@ -303,7 +304,9 @@
     "STRATA_QSA_SPLIT_ATTN": "1",
     "STRATA_TOPK_SPLIT": "1",
     "STRATA_GU_NT512": "1",
-    "STRATA_NATIVE_DENSE_ARENA": "1"
+    "STRATA_NATIVE_DENSE_ARENA": "1",
+    "STRATA_HC_SOA128": "1",
+    "STRATA_BATCH_DIRECT_SLOT": "1"
    }
   }
  },
