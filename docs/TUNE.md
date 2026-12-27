@@ -108,6 +108,10 @@ in the `3gpu` recipe since 2026-12-27; on 2 and 4 cards they are off and not mea
 2. **N-gram matrices on other cards** (Layers and cards), on: at most 1.5%. Do not use it with release 0.2.37-a16.2: there it
    could take the memory that the experts split needs.
 
+3. **Prompt buffers of each card's own** (Layers and cards), off, together with other **Layers on each card**: then every
+   expert is shared at 256K on `3gpu`, +5% with one request and +6% in a long conversation with 15/13/12. That split reads new
+   prompts 7% slower and was 15% slower with three long conversations at once. Not in the recipe yet; 14/14/12 is the next test.
+
 An instance made before takes them over with `./kit tune INSTANCE moe_split_early=2 ple_split=on`, then a start with `--replace`.
 
 ### New with Strata 0.2.37 (release 0.2.37-a16.1)

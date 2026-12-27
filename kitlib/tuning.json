@@ -206,6 +206,25 @@
    ]
   },
   {
+   "id": "split_own_buffers",
+   "group": "cards",
+   "name": "Prompt buffers of each card's own",
+   "where": {
+    "env": "STRATA_SPLIT_OWN_BUFFERS"
+   },
+   "type": "switch",
+   "what": "On: a card with 1.5 GiB to spare keeps its own buffers for reading prompts (1.5 GiB for Qwen4 at 256K). Off: every card lends the place of some experts while it reads a prompt and loads them again afterwards, as a full card always does. Off leaves room for the copies of the experts split, so try it when the start log says that layers keep their experts on one card.",
+   "default": "on",
+   "verdict": "measured",
+   "a16": "3 cards, 256K, 2026-12-27: off, with layers 15/13/12 (3 requests at once) or with 2 requests at once, every expert is shared: one request +5% and +6%, long conversation +6% and +4%, the next turn 25 ms later. With 15/13/12 new prompts are read 7% slower and three long conversations at once were 15% slower (one sample).",
+   "needs": {
+    "cards": 2
+   },
+   "try": [
+    "off"
+   ]
+  },
+  {
    "id": "moe_split_early",
    "group": "cards",
    "name": "Experts: the other cards start sooner",

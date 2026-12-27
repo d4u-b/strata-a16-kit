@@ -608,5 +608,22 @@ A clean repeat on 2026-12-26, English draft words in the base, nobody else on th
   with room for its own prompt buffers and 1.5 GiB more takes them (`generate.cpp`, 1.51 GiB here), and that used up what the
   missing request left. Worked out from the start log of 2026-12-24 it comes to 2.08 GiB free, the log says 2.09. The same rule
   explains why 15/13/12 with 768 MiB of room failed on 2026-12-24. `STRATA_SPLIT_OWN_BUFFERS=0` turns it off. With it all copies
-  should fit at 256K, with 3 requests on layers 15/13/12 or with 2 on 12/14/14. That is a calculation, not measured.
-- Two requests at once and the memory test (`--only full`) were not run with the new settings.
+  should fit at 256K, with 3 requests on layers 15/13/12 or with 2 on 12/14/14. They did (next test).
+
+### Every expert shared at 256K (2026-12-27, 0.2.37-a16.3, 6 rounds, both settings above in the base)
+
+| change | one request, tok/s | long conversation, tok/s | two requests, tok/s | new prompt, tok/s | next turn, ms | long conversations at once, tok/s together | most memory in use, MiB |
+|---|---|---|---|---|---|---|---|
+| base | 83.3 | 85.9 | 99.1 | 2,303 | 741 | 3: 99.4 | 12,013 / 14,389 / 14,883 |
+| `layers=15/13/12 STRATA_SPLIT_OWN_BUFFERS=0` | 87.3 (+5%) | 91.1 (+6%) | 100.3 (+1%) | 2,136 (-7%) | 767 | 3: 84.8 (-15%) | 12,675 / 13,841 / 14,539 |
+| `parallel=2 STRATA_SPLIT_OWN_BUFFERS=0` | 87.9 (+6%) | 89.0 (+4%) | 101.1 (+2%) | 2,300 | 766 | 2: 82.3 | 10,859 / 11,813 / 14,607 |
+| `STRATA_HC_WIDE=0`, a control that does nothing | 83.3 (0%) | 83.5 (-3%) | 100.0 (+1%) | 2,301 | 744 | 3: 98.0 | 12,013 / 14,389 / 14,883 |
+
+- **With `STRATA_SPLIT_OWN_BUFFERS=0` every layer shares its experts at 256K**, in both rows, and one request is 4% to 6% faster.
+  Same text. The three conversations held 133,000 tokens each, and memory was enough in every row.
+- **15/13/12 is slower in two other cases.** New prompts are read 7% slower: the first card then runs 15 layers, and 14/15 of 2,303
+  is 2,149. Three long conversations at once gave 85 instead of 98 to 99 tok/s together (one sample). Why is not known; the longest
+  card is a guess.
+- **The fullest card has more room than before**: 817 MiB free at the peak instead of 473.
+- By the same calculation, which came within 0.03 GiB of what this test left on each card, 14/14/12 is the only split with every
+  expert shared and no card above 14 layers. Not measured.
