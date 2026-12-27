@@ -215,8 +215,8 @@
    "type": "choice",
    "what": "With the experts split on: the other cards get a layer's input while the first card still chooses the experts, and start right after that choice. A second plan that a divided layer does not read is left out. The second way also starts the shared expert after the choice. Same text either way: the start check compares it bit by bit. One request at a time. Needs release 0.2.37-a16.2 or later; older engines ignore it.",
    "default": "off",
-   "verdict": "not measured",
-   "a16": "3 cards, 0.2.37, 2026-12-27, one run: the second way +4% with one request and +2% in a long conversation, the first way +1% and 0%; a control that does nothing 0% and -2%. Same text. Needs a second test.",
+   "verdict": "in use",
+   "a16": "3 cards, 0.2.37, 2026-12-27: the second way gave +4% with one request and +2% in a long conversation in all three of its rows (two tests); the first way +1% and 0%. A control that does nothing: 0%. Same text. In the 3gpu recipe. Not measured on 2 or 4 cards.",
    "values": [
     [
      "1",
@@ -245,8 +245,8 @@
    "type": "switch",
    "what": "Layer 1 multiplies the step's n-gram rows by two large matrices (40 MiB). On: two other cards do that while the first card runs layer 0. Same text: the start check compares it bit by bit, and its line in the log says how long the first card needs for it. One request at a time. Needs release 0.2.37-a16.3 or later (in 0.2.37-a16.2 it could take the memory of the experts split).",
    "default": "off",
-   "verdict": "not measured",
-   "a16": "No fair test yet: in release 0.2.37-a16.2 it left the third card 27 MiB short, so layers 0-11 kept their experts on one card, and it was 2% slower. From the profile of 2026-12-24 it can save at most about 0.5 ms of a 30 ms step.",
+   "verdict": "in use",
+   "a16": "3 cards, 0.2.37-a16.3, 2026-12-27, one test, beside the setting above: 0% with one request and +2% in a long conversation, inside the noise. Same text. The first card alone needs 0.45 ms of a 29 ms step for these matrices, so it cannot bring more than 1.5%. In the 3gpu recipe. Not measured on 2 or 4 cards.",
    "needs": {
     "cards": 2
    }

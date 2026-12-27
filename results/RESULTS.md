@@ -584,8 +584,29 @@ A clean repeat on 2026-12-26, English draft words in the base, nobody else on th
 | both and `STRATA_MOE_SPLIT_SPARE=0` | 80.2 (-1%) | 80.1 (-2%) | 2,299 | 65% |
 | `STRATA_HC_WIDE=0`, a control that does nothing | 81.2 (0%) | 80.6 (-2%) | 2,301 | 64% |
 
-- **`STRATA_MOE_SPLIT_EARLY=2` looks like a gain, not proven yet**: the same settings move by about 3% from test to test.
+- `STRATA_MOE_SPLIT_EARLY=2` looked like a gain; the next test confirmed it (below).
 - **The two rows with `STRATA_PLE_SPLIT` are not a fair test.** In release 0.2.37-a16.2 its copy took its memory first. The third
   card then had 1,998 MiB free for a share of layers 0-11 that needs 2,025, so those layers were not divided. Release 0.2.37-a16.3
   gives the experts their room first. `STRATA_MOE_SPLIT_SPARE=0` was measured only in this state.
 - Layers 12-25 stay on one card in every row, as before at 256K.
+
+### The second test (2026-12-27, 0.2.37-a16.3, 6 rounds, the same base)
+
+| change | one request, tok/s | long conversation, tok/s | new prompt, tok/s | next turn, ms | guesses kept |
+|---|---|---|---|---|---|
+| base | 80.1 | 83.0 | 2,308 | 748 | 63% |
+| `STRATA_MOE_SPLIT_EARLY=2` | 83.1 (+4%) | 84.3 (+2%) | 2,303 | 748 | 62% |
+| the same again, as the last row | 83.2 (+4%) | 84.3 (+2%) | 2,305 | 747 | 62% |
+| **`STRATA_MOE_SPLIT_EARLY=2 STRATA_PLE_SPLIT=1`** | **83.4 (+4%)** | **86.0 (+4%)** | 2,303 | 744 | 63% |
+| `STRATA_MOE_SPLIT_EARLY=2`, 2 requests at once instead of 3 | 79.5 (-1%) | 81.2 (-2%) | 2,320 | 697 | 62% |
+| `STRATA_HC_WIDE=0`, a control that does nothing | 80.1 (0%) | 83.1 (0%) | 2,308 | 747 | 63% |
+
+- **Both are in the 3gpu recipe since then.** `STRATA_MOE_SPLIT_EARLY=2` was faster in all three of its rows, with the same text.
+  What `STRATA_PLE_SPLIT` adds (0% and +2%) is one test and inside the noise. Its start check found the rows identical and says
+  that the first card alone needs 442 to 464 us for the two matrices (3 tokens), about 1.5% of a step: it cannot bring more.
+- **2 requests at once instead of 3 made no room for the experts.** The third card had 2,140 MiB free instead of 2,162. A card
+  with room for its own prompt buffers and 1.5 GiB more takes them (`generate.cpp`, 1.51 GiB here), and that used up what the
+  missing request left. Worked out from the start log of 2026-12-24 it comes to 2.08 GiB free, the log says 2.09. The same rule
+  explains why 15/13/12 with 768 MiB of room failed on 2026-12-24. `STRATA_SPLIT_OWN_BUFFERS=0` turns it off. With it all copies
+  should fit at 256K, with 3 requests on layers 15/13/12 or with 2 on 12/14/14. That is a calculation, not measured.
+- Two requests at once and the memory test (`--only full`) were not run with the new settings.

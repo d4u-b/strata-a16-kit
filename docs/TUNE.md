@@ -100,20 +100,15 @@ results/RESULTS.md has the whole table.
 
 ### New in release 0.2.37-a16.3
 
-Two changes for one request on two or more cards (patches 0006 and 0007), both off. The text stays the same, bit for bit.
-Both only move work to a time when the cards wait, so expect a few percent at most:
+Two changes for one request on two or more cards (patches 0006 and 0007). The text stays the same, bit for bit. Both are
+in the `3gpu` recipe since 2026-12-27; on 2 and 4 cards they are off and not measured:
 
 1. **Experts: the other cards start sooner** (Layers and cards), the second way: +4% with one request and +2% in a long
-   conversation on `3gpu` in one run (results/RESULTS.md). A second test must confirm it.
-2. **N-gram matrices on other cards** (Layers and cards), on: no fair test yet. Do not use it with release 0.2.37-a16.2: there
-   it could take the memory that the experts split needs.
+   conversation, in all three of its rows (results/RESULTS.md).
+2. **N-gram matrices on other cards** (Layers and cards), on: at most 1.5%. Do not use it with release 0.2.37-a16.2: there it
+   could take the memory that the experts split needs.
 
-A control that changes nothing (`STRATA_HC_WIDE=0`) shows how much a row moves by itself:
-
-```sh
-./kit speed INSTANCE --rounds 6 --only one,long --try='moe_split_early=2' --try='STRATA_HC_WIDE=0' \
-  --try='moe_split_early=2 ple_split=on'
-```
+An instance made before takes them over with `./kit tune INSTANCE moe_split_early=2 ple_split=on`, then a start with `--replace`.
 
 ### New with Strata 0.2.37 (release 0.2.37-a16.1)
 
