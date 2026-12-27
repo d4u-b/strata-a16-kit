@@ -100,19 +100,20 @@ results/RESULTS.md has the whole table.
 
 ### New in release 0.2.37-a16.3
 
-Two changes for one request on two or more cards (patches 0006 and 0007). The text stays the same, bit for bit. Both are
-in the `3gpu` recipe since 2026-12-27; on 2 and 4 cards they are off and not measured:
+Two changes for one request on two or more cards (patches 0006 and 0007), and the setting that makes room for them. The text
+stays the same. All are in the `3gpu` recipe since 2026-12-27; on 2 and 4 cards they are off and not measured:
 
 1. **Experts: the other cards start sooner** (Layers and cards), the second way: +4% with one request and +2% in a long
    conversation, in all three of its rows (results/RESULTS.md).
 2. **N-gram matrices on other cards** (Layers and cards), on: at most 1.5%. Do not use it with release 0.2.37-a16.2: there it
    could take the memory that the experts split needs.
 
-3. **Prompt buffers of each card's own** (Layers and cards), off, together with other **Layers on each card**: then every
-   expert is shared at 256K on `3gpu`, +5% with one request and +6% in a long conversation with 15/13/12. That split reads new
-   prompts 7% slower and was 15% slower with three long conversations at once. Not in the recipe yet; 14/14/12 is the next test.
+3. **Prompt buffers of each card's own** (Layers and cards), off, with **Layers on each card** 14/14/12: then every expert is
+   shared at 256K on `3gpu`. One request +5%, long conversation +3%, three long conversations at once +8%, new prompts read 4%
+   slower. In the `3gpu` recipe too. It fits 256K and 3 requests at once; for other sizes set both back to their default.
 
-An instance made before takes them over with `./kit tune INSTANCE moe_split_early=2 ple_split=on`, then a start with `--replace`.
+An instance made before takes them over with `./kit tune INSTANCE moe_split_early=2 ple_split=on split_own_buffers=off
+layers=14/14/12`, then a start with `--replace`.
 
 ### New with Strata 0.2.37 (release 0.2.37-a16.1)
 

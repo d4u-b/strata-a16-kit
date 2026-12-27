@@ -476,6 +476,9 @@ def router_config(r, layout_name, instance, gpus):
     for flag, value in sorted(lay.get("args", {}).items()):
         for e in each:
             set_arg(e["args"], flag, value)
+    for key in lay.get("drop_env", []):       # a variant's switch that belongs to its own context or layers
+        for e in each:
+            e.get("env", {}).pop(key, None)
     ctx = set(e["args"][e["args"].index("--max-context") + 1] for e in each)
     if len(ctx) != 1:
         raise Stop("the variants of layout %s have different contexts (%s). One port has one context limit: give the "

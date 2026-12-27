@@ -50,7 +50,7 @@
    "what": "How many of the model's layers each card holds, for example 12/12/12/4. The last card also holds the output head and the draft layer. Automatic: the engine divides them by memory.",
    "default": "automatic",
    "verdict": "measured",
-   "a16": "In use: 11/11/11/7, which the server's owner found faster than 12/12/12/4 on 2026-12-15 (with the direct hand-over; the figures did not reach the kit). Earlier: 12/12/12/4 against an even 10 a card, +28% with four requests and the same for one; 11/11/11/7 read long prompts about 12% faster. Three cards, 0.2.37, 256K, 2026-12-24: 15/13/12 with moe_split_room 768 gave +2% with one request (noise), +1% with two, and prompts read 6% slower; layers 0-14 then kept their experts on one card. Automatic gives 12/14/14: keep it.",
+   "a16": "3 cards at 256K: 14/14/12 with split_own_buffers off is in the 3gpu recipe (2026-12-27: one request +5%, three long conversations at once +8%). 4 cards, in use: 11/11/11/7, which the server's owner found faster than 12/12/12/4 on 2026-12-15 (with the direct hand-over; the figures did not reach the kit). Earlier: 12/12/12/4 against an even 10 a card, +28% with four requests and the same for one; 11/11/11/7 read long prompts about 12% faster. Three cards, 0.2.37, 256K, 2026-12-24: 15/13/12 with moe_split_room 768 gave +2% with one request (noise), +1% with two, and prompts read 6% slower; layers 0-14 then kept their experts on one card. Automatic gives 12/14/14: keep it.",
    "needs": {
     "cards": 2
    },
@@ -216,7 +216,7 @@
    "what": "On: a card with 1.5 GiB to spare keeps its own buffers for reading prompts (1.5 GiB for Qwen4 at 256K). Off: every card lends the place of some experts while it reads a prompt and loads them again afterwards, as a full card always does. Off leaves room for the copies of the experts split, so try it when the start log says that layers keep their experts on one card.",
    "default": "on",
    "verdict": "measured",
-   "a16": "3 cards, 256K, 2026-12-27: off, with layers 15/13/12 (3 requests at once) or with 2 requests at once, every expert is shared: one request +5% and +6%, long conversation +6% and +4%, the next turn 25 ms later. With 15/13/12 new prompts are read 7% slower and three long conversations at once were 15% slower (one sample).",
+   "a16": "3 cards, 256K, 2026-12-27: off, with layers 15/13/12 (3 requests at once) or with 2 requests at once, every expert is shared: one request +5% and +6%, long conversation +6% and +4%, the next turn 25 ms later. With layers 14/14/12: +5%, +3%, three long conversations at once +8%, new prompts read 4% slower: in the 3gpu recipe. 15/13/12 was about 15% slower with three long conversations at once, in two tests.",
    "needs": {
     "cards": 2
    },

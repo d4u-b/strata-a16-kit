@@ -626,4 +626,20 @@ A clean repeat on 2026-12-26, English draft words in the base, nobody else on th
   card is a guess.
 - **The fullest card has more room than before**: 817 MiB free at the peak instead of 473.
 - By the same calculation, which came within 0.03 GiB of what this test left on each card, 14/14/12 is the only split with every
-  expert shared and no card above 14 layers. Not measured.
+  expert shared and no card above 14 layers. It is the next test.
+
+### Layers 14/14/12 (2026-12-27, 0.2.37-a16.3, 6 rounds, the same base)
+
+| change | one request, tok/s | long conversation, tok/s | two requests, tok/s | new prompt, tok/s | next turn, ms | 3 long conversations at once, tok/s together | most memory in use, MiB |
+|---|---|---|---|---|---|---|---|
+| base | 83.3 | 85.9 | 99.2 | 2,304 | 746 | 96.7 | 12,013 / 14,389 / 14,883 |
+| **`layers=14/14/12 STRATA_SPLIT_OWN_BUFFERS=0`** | **87.7 (+5%)** | **88.9 (+3%)** | **100.7 (+2%)** | 2,218 (-4%) | 768 | **104.6 (+8%)** | 12,429 / 14,091 / 14,537 |
+| `layers=15/13/12 STRATA_SPLIT_OWN_BUFFERS=0` | 87.3 (+5%) | 91.1 (+6%) | 100.0 (+1%) | 2,135 (-7%) | 768 | 83.3 (-14%) | 12,675 / 13,841 / 14,539 |
+
+- **14/14/12 is in the 3gpu recipe since then**, with `STRATA_SPLIT_OWN_BUFFERS=0`. Same text, every expert shared.
+- **15/13/12 is slower with three long conversations at once in both tests** (84.8 and 83.3; the base gave 99.4, 98.0 and 96.7).
+  It was 2% faster than 14/14/12 in the long conversation of one user.
+- New prompts are read 4% slower with 14/14/12. Its longest card has as many layers as the base's, so the number of layers does
+  not explain it all. The fourth attention layer on the second card is a guess.
+- **All of 2026-12-27 together, 3 cards at 256K:** one request 80.1 -> 87.7 tok/s (+9%), long conversation 83.0 -> 88.9 (+7%),
+  between tests of the same day.
