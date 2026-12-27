@@ -293,7 +293,7 @@ def fell_short(name, cfg, seen):
         with open(p, errors="replace") as f:
             f.seek(seen.get(p, 0) if seen.get(p, 0) <= os.path.getsize(p) else 0)
             for line in f:
-                if re.search(r"WARNING: --(batch|max-context) |STRATA_MOE_SPLIT: .*keep their experts on one card"
+                if re.search(r"WARNING: --(batch|max-context) |STRATA_MOE_SPLIT: .*keep their experts on one card|STRATA_PLE_SPLIT: .*stay on one card"
                              r"|--pipeline-windows \d is off: ", line):
                     found.append("%s: %s" % (label, line.strip()[:400]))
                     say("  note, " + found[-1])
