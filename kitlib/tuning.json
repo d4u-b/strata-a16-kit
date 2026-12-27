@@ -733,9 +733,8 @@
    "type": "switch",
    "what": "For requests with a temperature: the draft layer draws its guess with the same random numbers as the model, so more guesses are kept.",
    "default": "off",
-   "verdict": "not measured",
-   "a16": "Not measured on the A16. On an RTX 3060 more guesses were kept (62% -> 67%) and the speed stayed the same; there a longer window costs more than here.",
-   "suggest": true,
+   "verdict": "no gain",
+   "a16": "3 cards, 0.2.37, temperature 0.7, 2026-12-27: one request -1%, long conversation -1%, the same as a control that does nothing; 64% of the guesses kept against 63%.",
    "text": true
   },
   {
@@ -748,9 +747,8 @@
    "type": "switch",
    "what": "Another way to draw the words that keeps more guesses. Use it together with the setting above. Sampled texts differ from before.",
    "default": "off",
-   "verdict": "not measured",
-   "a16": "Not measured on the A16. +9% on a Ryzen AI Max+ 395, no gain on an RTX 3060.",
-   "suggest": true,
+   "verdict": "no gain",
+   "a16": "3 cards, 0.2.37, temperature 0.7, 2026-12-27: with the setting above, one request -1%, long conversation -1%, 65% kept; with 4 guesses -3% and +1%, 58% kept.",
    "text": true
   },
   {
@@ -1015,7 +1013,7 @@
    "what": "On by default from Strata 0.2.37 on every sm_86 card, the A16's chip family included. Off is what 0.2.36 did. Prompt pieces of 16 tokens or more compute the dense matrices in int8 instead of FP16. The engine's own line says it is not bit-exact. Needs release 0.2.37-a16.1; an older one ignores it.",
    "default": "on",
    "verdict": "not measured",
-   "a16": "Not measured on the A16. It changes how a prompt is read, so a follow-up's answer can change too. Test with sampled requests.",
+   "a16": "3 cards, 0.2.37, temperature 0.7, 2026-12-27: off, new prompts are read 8% slower (2,488 -> 2,300 tok/s); decoding stays the same as a control. Upstream turned it off for this chip family after 0.2.37: with it on, a recall test at 128K found 4 of 5 facts instead of 5 of 5 (their test, not repeated here).",
    "try": [
     "on",
     "off"
@@ -1585,27 +1583,6 @@
   "STRATA_VHEAD_BITPLANE": "it gave wrong text on the A16 (round 9)"
  },
  "suggested": [
-  {
-   "set": {
-    "coupled": "1"
-   },
-   "why": "Keeps more guesses for requests with a temperature. Not measured here."
-  },
-  {
-   "set": {
-    "coupled": "1",
-    "gumbel": "1"
-   },
-   "why": "The second method of the same."
-  },
-  {
-   "set": {
-    "coupled": "1",
-    "gumbel": "1",
-    "spec": "4"
-   },
-   "why": "If more guesses are kept, a longer window can pay."
-  },
   {
    "set": {
     "spec": "4"

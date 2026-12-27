@@ -555,3 +555,18 @@ A clean repeat on 2026-12-26, English draft words in the base, nobody else on th
 - The memory held (`./kit speed INSTANCE --only full`, 3,000 experts and the direct slot): three conversations of 93,867, 94,703
   and 95,807 tokens at once, three turns each, then a short question. All were answered; at most 13,550 MiB of the card were in
   use, and the last turn ran at 65.2 tok/s together. One test. The `1gpu` recipe has this setting now.
+
+## Better guesses on 3 cards (`./kit speed`, 2026-12-27, 0.2.37-a16.1, 256K, 6 rounds, temperature 0.7)
+
+| change | one request, tok/s | long conversation, tok/s | two requests, tok/s | new prompt, tok/s | guesses kept |
+|---|---|---|---|---|---|
+| base | 80.8 | 83.3 | 99.2 | 2,488 | 63% |
+| `STRATA_SPEC_COUPLED=1` | 79.8 | 82.1 | 102.3 | 2,490 | 64% |
+| the same and `STRATA_SPEC_GUMBEL=1` | 80.2 | 82.6 | 101.0 | 2,487 | 65% |
+| both and `--spec 4` | 78.4 | 84.1 | 99.7 | 2,488 | 58% |
+| `STRATA_HC_WIDE=0`, a control that does nothing | 80.3 | 81.5 | 101.6 | 2,483 | 62% |
+| `STRATA_PF_GEMM_W8A8=0` | 80.3 | 81.2 | 101.6 | 2,300 | 62% |
+
+- **Sampled guesses give nothing**: every difference is as small as the control's.
+- **`STRATA_PF_GEMM_W8A8=0` reads new prompts 8% slower** and decodes as fast as the control. Strata turned that kernel off for
+  this chip family after 0.2.37, because a recall test at 128K found 4 of 5 facts with it and 5 of 5 without. Not repeated here.
