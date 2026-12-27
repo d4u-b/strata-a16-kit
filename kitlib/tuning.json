@@ -206,6 +206,52 @@
    ]
   },
   {
+   "id": "moe_split_early",
+   "group": "cards",
+   "name": "Experts: the other cards start sooner",
+   "where": {
+    "env": "STRATA_MOE_SPLIT_EARLY"
+   },
+   "type": "choice",
+   "what": "With the experts split on: the other cards get a layer's input while the first card still chooses the experts, and start right after that choice. A second plan that a divided layer does not read is left out. The second way also starts the shared expert after the choice. Same text either way: the start check compares it bit by bit. One request at a time. Needs release 0.2.37-a16.2 or later; older engines ignore it.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured. From the profile of 2026-12-24 it can save at most about 1 ms of a 30 ms step on 3 cards.",
+   "values": [
+    [
+     "1",
+     "Start sooner"
+    ],
+    [
+     "2",
+     "Start sooner, shared expert after the choice"
+    ]
+   ],
+   "needs": {
+    "cards": 2
+   },
+   "try": [
+    "1",
+    "2"
+   ]
+  },
+  {
+   "id": "ple_split",
+   "group": "cards",
+   "name": "N-gram matrices on other cards",
+   "where": {
+    "env": "STRATA_PLE_SPLIT"
+   },
+   "type": "switch",
+   "what": "Layer 1 multiplies the step's n-gram rows by two large matrices (40 MiB). On: two other cards do that while the first card runs layer 0. Same text: the start check compares it bit by bit, and its line in the log says how long the first card needs for it. One request at a time. Needs release 0.2.37-a16.2 or later; older engines ignore it.",
+   "default": "off",
+   "verdict": "not measured",
+   "a16": "Not measured. From the profile of 2026-12-24 it can save at most about 0.5 ms of a 30 ms step on 3 cards.",
+   "needs": {
+    "cards": 2
+   }
+  },
+  {
    "id": "moe_split_hot",
    "group": "cards",
    "name": "Experts: hot ones on every card",
@@ -1591,9 +1637,16 @@
   },
   {
    "set": {
-    "moe_split_spare": "1"
+    "moe_split_early": "1",
+    "ple_split": "on"
    },
-   "why": "2 beat 5. Fewer than 2 was not measured."
+   "why": "Release 0.2.37-a16.2: the other cards start their part sooner. The text stays the same."
+  },
+  {
+   "set": {
+    "moe_split_spare": "0"
+   },
+   "why": "2 beat 5. Fewer than 2 was not measured; fewer results come back over the bus."
   },
   {
    "set": {

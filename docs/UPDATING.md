@@ -123,7 +123,7 @@ Going back is the same with the old release name. Old releases stay in `out/rele
 
 ## The build number
 
-`kit.json` has `"build": 1`. The release name ends with it. Raise it when the patches change and the Strata version
+`kit.json` has a `"build"` number. The release name ends with it. Raise it when the patches change and the Strata version
 does not, so that the new build gets its own folder and the old one stays. Set it back to 1 for a new Strata
 version.
 

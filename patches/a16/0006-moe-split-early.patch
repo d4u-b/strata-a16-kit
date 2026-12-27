@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: strata-a16-kit <kit@localhost>
+Date: Sun, 27 Dec 2026 16:06:07 +0700
+Subject: [PATCH] engine: the other cards start a layer's divided experts
+ sooner (STRATA_MOE_SPLIT_EARLY), opt-in
+
+With STRATA_MOE_SPLIT the card that runs a layer routed, launched the window's own plan (which a divided layer does not
+read), and only then sent the input to the other cards. They finish last on the A16, so each of these steps is time the
+whole layer waits.
+
+STRATA_MOE_SPLIT_EARLY=1: the input goes out before the routing, the other cards start right after it, and the window's
+own plan is not launched for such a layer. The split's own plan reports an expert out of VRAM the way the window's does.
+=2: the shared expert's branch also starts after the routing instead of beside it. ExpertSplit::record is now three steps
+(send, start, finish); the default path records the same operations in the same order as before. The start check runs the
+early order too, bit by bit.
+
+Checked without a GPU: a mock runtime that runs the streams in random order within the recorded dependencies (640 windows
+of 3 layers, no wrong row; versions with a wait taken out fail). Speed: not measured.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/MULTI_GPU.md                           |  5 ++
+ docs/SETTINGS.md                            |  1 +
+ engine/include/strata/core/expert_split.hpp | 17 +++-
+ engine/src/core/expert_split.cu             | 98 +++++++++++++++------
+ engine/src/core/verify.cpp                  | 61 +++++++++++--
+ terminal/data/settings-register.json        | 30 +++++++
+ 6 files changed, 176 insertions(+), 36 deletions(-)
+
+diff --git a/docs/MULTI_GPU.md b/docs/MULTI_GPU.md
+index 3c24899f2..6057a1e4f 100644
+--- a/docs/MULTI_GPU.md
++++ b/docs/MULTI_GPU.md
+@@ -258,6 +258,11 @@ its share that fits, the hottest experts of each layer first; the rest stay with
+ memory, less the room, is shared evenly among the groups that have yet to place copies on it. The log has one more line per
+ group: how many of its experts each card took. Not measured.
+ 
++`STRATA_MOE_SPLIT_EARLY=1` lets the other cards start sooner. They get the layer's input while the first card still chooses the
++experts, and begin right after that choice. A second plan that a divided layer does not read is left out. `=2` also moves the start
++of the shared expert behind the choice. The results are the same, bit for bit; the start check covers this order too. Windows of one
++request only, unless `STRATA_MOE_SPLIT_BATCH=1`. Not measured.
++
+ **Measured on:** the same 4x A16 system and model, both heads and the matrices divided in every case, sampled requests, two rounds.
+ One short request went from 55.4 and 61.8 tokens/s (two prompts) to 61.8 and 70.8, and one at about 82,000 tokens from 65.8 to 76.5.
+ The start check found every row identical, and the short answers were the same. Two long requests: 75.0 and 76.3 in all. Four short
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index 6db630cc0..9cebffc16 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -478,6 +478,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_MOE_SH9` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_MOE_SPLIT` | on / off | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_MOE_SPLIT_BATCH` | on / off | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
++| `STRATA_MOE_SPLIT_EARLY` | number | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_MOE_SPLIT_FIT` | on / off | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_MOE_SPLIT_HOT` | number | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_MOE_SPLIT_ROOM` | number | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+diff --git a/engine/include/strata/core/expert_split.hpp b/engine/include/strata/core/expert_split.hpp
+index 204077f39..63c71c385 100644
+--- a/engine/include/strata/core/expert_split.hpp
++++ b/engine/include/strata/core/expert_split.hpp
+@@ -16,6 +16,9 @@
+ //                             layer first) instead of refusing the stage; the rest stay with the owner. Each card's free
+ //                             memory less the room is shared among the stages that have yet to place copies on it.
+ //   STRATA_MOE_SPLIT_ROOM=n   MiB a card keeps free after its copies (default 1024)
++//   STRATA_MOE_SPLIT_EARLY=1  the other cards start sooner: they get the activations while the owner still routes, and the routed ids
++//                             right after it; the window's own plan, which a divided layer does not read, is not launched
++//   STRATA_MOE_SPLIT_EARLY=2  the same, and the shared expert's branch starts after the routing instead of beside it
+ //
+ // At the start every expert's copy is checked through the kernels against the owner's slot, bit by bit, and the divided launch
+ // is timed against the whole one for 1 to 4 tokens. A token count that gains nothing stays on one card. Any difference, or a
+@@ -54,6 +57,7 @@ public:
+ 
+     static bool asked();          // the switch is on
+     static bool batch_on();       // the windows of several requests too
++    static int early_mode();      // STRATA_MOE_SPLIT_EARLY: 0 (default), 1 or 2
+ 
+     /// Null with one log line when something is in the way. The slots live on the current device and must outlive this object.
+     static std::unique_ptr<ExpertSplit> make(std::vector<Layer> layers, const Table& table, int n_expert, int k, int max_t,
+@@ -68,6 +72,14 @@ public:
+     /// `out` [n * k][n_embd]. Complete once `cs` gets past this point.
+     void record(int64_t l, const int32_t* ids, const void* xq, float* out, int n, cudaStream_t cs);
+ 
++    /// `record` in three steps, for STRATA_MOE_SPLIT_EARLY: the activations on their way to the other cards (once `xq` is written),
++    /// their share of the experts (once `ids` is written), and the owner's share with the rows put together. One layer at a time, in this
++    /// order, on one stream; `xq` stays unchanged until `finish`. `missing` (mapped host memory) is set to 1 when a routed expert is not
++    /// in the owner's VRAM, as the window's own plan does.
++    void send(int64_t l, const void* xq, int n, cudaStream_t cs);
++    void start(int64_t l, const int32_t* ids, int n, cudaStream_t cs, uint32_t* missing);
++    void finish(int64_t l, const void* xq, float* out, int n, cudaStream_t cs);
++
+ private:
+     struct Shared;
+     struct Peer {
+@@ -85,7 +97,10 @@ private:
+     bool open_fit(const std::vector<int>& others, Shared& s, std::string& why);   // STRATA_MOE_SPLIT_FIT
+     bool check(const std::string& name, std::string& why);
+     int rows_for(int n) const;
+-    void run(int li, bool divide, const int32_t* ids, const void* xq, float* out, int n, cudaStream_t cs);
++    void run(int li, const int32_t* ids, const void* xq, float* out, int n, cudaStream_t cs);
++    void run_send(const void* xq, int n, cudaStream_t cs);
++    void run_start(int li, const int32_t* ids, const void* xq, int n, cudaStream_t cs, uint32_t* missing);   // xq null: already sent
++    void run_finish(int li, const void* xq, float* out, int n, cudaStream_t cs);
+ 
+     std::vector<Layer> layers_;
+     std::map<int64_t, int> by_l_;
+diff --git a/engine/src/core/expert_split.cu b/engine/src/core/expert_split.cu
+index 197e6b50d..1a2d8b5f5 100644
+--- a/engine/src/core/expert_split.cu
++++ b/engine/src/core/expert_split.cu
+@@ -53,6 +53,7 @@ struct XsPlan {
+     const unsigned char* hold = nullptr;             // this layer: bitmask of the cards holding a copy of each expert
+     int32_t* plan = nullptr;
+     int32_t* where = nullptr;                        // the owner: [other card][row] -> entry, -1 = none
++    uint32_t* missing = nullptr;                     // the owner, optional (mapped host memory): 1 when an expert is not in VRAM
+ };
+ 
+ __global__ void __launch_bounds__(kM) xs_plan(const XsPlan p) {
+@@ -98,6 +99,7 @@ __global__ void __launch_bounds__(kM) xs_plan(const XsPlan p) {
+                 s_cls[j] = c; s_grp[j] = groups[c]++; s_at[j] = used[c];
+                 used[c] += s_cnt[j];
+             }
++        if (s_bad && p.missing != nullptr) { *(volatile uint32_t*) p.missing = 1; __threadfence_system(); }
+         s_groups = groups[p.me]; s_entries = used[p.me];
+         p.plan[0] = s_groups; p.plan[1] = s_entries; p.plan[2] = 0; p.plan[3] = 0;
+         p.plan[kStart + s_groups] = s_entries;
+@@ -206,6 +208,11 @@ bool ExpertSplit::batch_on() {
+     return !s.empty() && std::atoi(s.c_str()) != 0;
+ }
+ 
++int ExpertSplit::early_mode() {
++    static const std::string s = env_of(std::getenv("STRATA_MOE_SPLIT_EARLY"));
++    return s.empty() ? 0 : std::max(0, std::min(2, std::atoi(s.c_str())));
++}
++
+ ExpertSplit::~ExpertSplit() {
+     for (Peer& p : peers_) {
+         const OnDev on(p.dev);
+@@ -546,45 +553,68 @@ bool ExpertSplit::takes(int64_t l, int n) const {
+ }
+ 
+ void ExpertSplit::record(int64_t l, const int32_t* ids, const void* xq, float* out, int n, cudaStream_t cs) {
+-    run(by_l_.at(l), true, ids, xq, out, n, cs);
++    run(by_l_.at(l), ids, xq, out, n, cs);
++}
++void ExpertSplit::send(int64_t, const void* xq, int n, cudaStream_t cs) { run_send(xq, n, cs); }
++void ExpertSplit::start(int64_t l, const int32_t* ids, int n, cudaStream_t cs, uint32_t* missing) {
++    run_start(by_l_.at(l), ids, nullptr, n, cs, missing);
++}
++void ExpertSplit::finish(int64_t l, const void* xq, float* out, int n, cudaStream_t cs) { run_finish(by_l_.at(l), xq, out, n, cs); }
++
++void ExpertSplit::run(int li, const int32_t* ids, const void* xq, float* out, int n, cudaStream_t cs) {
++    run_start(li, ids, xq, n, cs, nullptr);
++    run_finish(li, xq, out, n, cs);
+ }
+ 
+-void ExpertSplit::run(int li, bool divide, const int32_t* ids, const void* xq, float* out, int n, cudaStream_t cs) {
++// STRATA_MOE_SPLIT_EARLY: the activations alone, ahead of the ids.
++void ExpertSplit::run_send(const void* xq, int n, cudaStream_t cs) {
++    const size_t xq_bytes = (size_t) n * (size_t) (n_embd_ / 32) * 36;
++    ck(cudaEventRecord(in_, cs), "start");
++    for (Peer& p : peers_) {
++        const OnDev on(p.dev);
++        ck(cudaStreamWaitEvent(p.stream, in_, 0), "start");
++        ck(cudaMemcpyAsync(p.xq, xq, xq_bytes, cudaMemcpyDeviceToDevice, p.stream), "sending the input");
++    }
++}
++
++// The other cards' whole part, then the owner's plan. `xq` null: run_send has it on its way (the same streams, so in order).
++void ExpertSplit::run_start(int li, const int32_t* ids, const void* xq, int n, cudaStream_t cs, uint32_t* missing) {
+     const Layer& ly = layers_[(size_t) li];
+-    const int cap = n * k_, cards = (int) peers_.size() + 1;
+-    const int rows = divide ? rows_for(n) : 0;   // 0: every expert stays with the owner
++    const int cap = n * k_, cards = (int) peers_.size() + 1, rows = rows_for(n);
+     XsPlan pl;
+     pl.n = cap; pl.k = k_; pl.n_expert = n_expert_; pl.cards = cards; pl.rows = rows;
+     if (cls_d != nullptr) {
+         pl.cls = cls_d + (size_t) li * (size_t) n_expert_;
+         pl.hold = hold_d + (size_t) li * (size_t) n_expert_;
+     }
+-    if (divide) {
+-        ck(cudaEventRecord(in_, cs), "start");
+-        const size_t xq_bytes = (size_t) n * (size_t) (n_embd_ / 32) * 36;
+-        for (size_t i = 0; i < peers_.size(); ++i) {
+-            Peer& p = peers_[i];
+-            const OnDev on(p.dev);
+-            ck(cudaStreamWaitEvent(p.stream, in_, 0), "start");
+-            ck(cudaMemcpyAsync(p.xq, xq, xq_bytes, cudaMemcpyDeviceToDevice, p.stream), "sending the input");
+-            XsPlan q = pl;
+-            q.ids = ids;   // a few bytes, read from the owner's card directly: one copy fewer
+-            q.me = (int) i + 1; q.plan = p.plan;
+-            q.tab = shared_->cards[i].tab + (size_t) li * (size_t) n_expert_;
+-            xs_plan<<<1, kM, 0, p.stream>>>(q);
+-            ck(cudaGetLastError(), "planning");
+-            grouped(ly.L, p.plan, cap, p.xq, p.scratch, p.out, p.stream);
+-            ck(cudaMemcpyAsync(p.land, p.out, (size_t) rows * (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToDevice, p.stream),
+-               "returning the rows");
+-            ck(cudaEventRecord(p.done, p.stream), "end");
+-        }
++    ck(cudaEventRecord(in_, cs), "start");
++    const size_t xq_bytes = (size_t) n * (size_t) (n_embd_ / 32) * 36;
++    for (size_t i = 0; i < peers_.size(); ++i) {
++        Peer& p = peers_[i];
++        const OnDev on(p.dev);
++        ck(cudaStreamWaitEvent(p.stream, in_, 0), "start");
++        if (xq != nullptr) ck(cudaMemcpyAsync(p.xq, xq, xq_bytes, cudaMemcpyDeviceToDevice, p.stream), "sending the input");
++        XsPlan q = pl;
++        q.ids = ids;   // a few bytes, read from the owner's card directly: one copy fewer
++        q.me = (int) i + 1; q.plan = p.plan;
++        q.tab = shared_->cards[i].tab + (size_t) li * (size_t) n_expert_;
++        xs_plan<<<1, kM, 0, p.stream>>>(q);
++        ck(cudaGetLastError(), "planning");
++        grouped(ly.L, p.plan, cap, p.xq, p.scratch, p.out, p.stream);
++        ck(cudaMemcpyAsync(p.land, p.out, (size_t) rows * (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToDevice, p.stream),
++           "returning the rows");
++        ck(cudaEventRecord(p.done, p.stream), "end");
+     }
+-    pl.ids = ids; pl.me = 0; pl.plan = plan_; pl.where = where_;
++    pl.ids = ids; pl.me = 0; pl.plan = plan_; pl.where = where_; pl.missing = missing;
+     pl.res = table_.d_res + ly.l * n_expert_; pl.cache_base = table_.cache_base; pl.slot_off = table_.slot_off_d; pl.blob = table_.blob;
+     xs_plan<<<1, kM, 0, cs>>>(pl);
+     ck(cudaGetLastError(), "planning");
+-    grouped(ly.L, plan_, cap, xq, scratch_, out, cs);
+-    if (!divide) return;
++}
++
++// The owner's experts, then the other cards' rows into their places.
++void ExpertSplit::run_finish(int li, const void* xq, float* out, int n, cudaStream_t cs) {
++    const int rows = rows_for(n);
++    grouped(layers_[(size_t) li].L, plan_, n * k_, xq, scratch_, out, cs);
+     XsPlace pc;
+     pc.where = where_; pc.rows = rows; pc.others = (int) peers_.size(); pc.n_embd = (int) n_embd_; pc.out = out;
+     for (size_t i = 0; i < peers_.size(); ++i) {
+@@ -649,7 +679,7 @@ bool ExpertSplit::check(const std::string& name, std::string& why) {
+     auto send_ids = [&](int n) {
+         ck(cudaMemcpy(ids, hid.data(), (size_t) n * (size_t) k_ * sizeof(int32_t), cudaMemcpyHostToDevice), "check ids");
+     };
+-    auto same = [&](int li, int n, const char* what) {
++    auto same = [&](int li, int n, const char* what, bool early = false) {
+         const size_t used = (size_t) n * (size_t) k_ * (size_t) n_embd_;
+         send_ids(n);
+         ck(cudaMemsetAsync(y, 0xff, used * sizeof(float), m.cs), "check");
+@@ -658,7 +688,13 @@ bool ExpertSplit::check(const std::string& name, std::string& why) {
+         ck(cudaStreamSynchronize(m.cs), "check run");
+         ck(cudaMemcpy(one.data(), y, used * sizeof(float), cudaMemcpyDeviceToHost), "check output");
+         ck(cudaMemsetAsync(y, 0xff, used * sizeof(float), m.cs), "check");
+-        run(li, true, ids, xq, y, n, m.cs);
++        if (early) {
++            run_send(xq, n, m.cs);
++            run_start(li, ids, nullptr, n, m.cs, nullptr);
++            run_finish(li, xq, y, n, m.cs);
++        } else {
++            run(li, ids, xq, y, n, m.cs);
++        }
+         ck(cudaStreamSynchronize(m.cs), "check run");
+         ck(cudaMemcpy(two.data(), y, used * sizeof(float), cudaMemcpyDeviceToHost), "check output");
+         if (std::memcmp(one.data(), two.data(), used * sizeof(float)) == 0) return true;
+@@ -701,6 +737,7 @@ bool ExpertSplit::check(const std::string& name, std::string& why) {
+             if (!same((int) li, n, "one card's experts")) return false;
+             draw(n, every);
+             if (!same((int) li, n, "a usual routing")) return false;
++            if (early_mode() > 0 && !same((int) li, n, "a usual routing, started early", true)) return false;
+             if (!hotpool.empty()) {
+                 draw(n, hotpool);
+                 if (!same((int) li, n, "the hot experts")) return false;
+@@ -725,7 +762,7 @@ bool ExpertSplit::check(const std::string& name, std::string& why) {
+             try {
+                 for (int c = 0; c < kChain; ++c) {
+                     const int li = c % (int) layers_.size();
+-                    if (divide) run(li, true, ids, xq, y, n, m.cs);
++                    if (divide) run(li, ids, xq, y, n, m.cs);
+                     else whole_run(li, n, ref + (size_t) c * ref_ints, y);
+                 }
+             } catch (const std::exception& e) { failed = e.what(); }
+@@ -757,6 +794,9 @@ bool ExpertSplit::check(const std::string& name, std::string& why) {
+     for (int n = timed + 1; n <= kM; ++n) sh.divide[n] = sh.divide[timed];
+     if (!any) { why = "dividing them gains nothing; us a layer by tokens" + times; return false; }
+     sh.checked_t = max_t_;
++    if (early_mode() > 0)
++        std::fprintf(stderr, "strata: STRATA_MOE_SPLIT_EARLY=%d: %s: the other cards get the input during the routing and start right after it\n",
++                     early_mode(), name.c_str());
+     const char* hotnote = hot_n_ > 0 ? "; the hottest experts of each layer also on every card" : "";
+     if (!sh.fit_note.empty())
+         std::fprintf(stderr, "strata: STRATA_MOE_SPLIT_FIT: %s: %s\n", name.c_str(), sh.fit_note.c_str());
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index aa01ee8a2..ecd0de6f1 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -2760,6 +2760,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+     }
+ #endif
+ 
++    // STRATA_MOE_SPLIT_EARLY: the layer whose divided experts pre() has started and post() finishes (-1: none)
++    int64_t xs_early_l = -1;
++#if defined(STRATA_HAVE_EXPERT_SPLIT)
++    const int xs_early_mode = ExpertSplit::early_mode();
++#else
++    const int xs_early_mode = 0;
++#endif
+ #ifdef STRATA_WITH_LOOP
+     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
+     auto pre = [&](size_t sidx, int grp) -> bool {
+@@ -4643,6 +4650,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         stamp(l, 16, grp);
+         const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (STRATA_QFUSE)
+         stamp(l, 32, grp);   // the profile only: the FFN-side read ends here, the router starts
++        xs_early_l = -1;     // STRATA_MOE_SPLIT_EARLY: the layer whose experts the split's other cards have already started
+         // with CPU experts in the window the shared expert forks off once the doorbell is published (it no longer
+         // competes with it for the GPU's first microseconds); STRATA_SH_FORK_LATE=0 forks at the top as before
+         static const bool sh_fork_late_env = [] {
+@@ -4697,7 +4705,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #endif
+         const bool sh_fork_late = sh_fork && sh_fork_late_env && !layer_ar_here;
+         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
+-        if (sh_fork && !sh_fork_late) {
++        // STRATA_MOE_SPLIT_EARLY: a layer whose experts are divided. The other cards take the activations while this one routes.
++        bool xs_early = false, xs_quant = false;
++#if defined(STRATA_HAVE_EXPERT_SPLIT)
++        xs_early = xs_early_mode > 0 && expert_split_ != nullptr && layer_ar_here && G == 1 &&
++                   strata::kernels::cpu::expert_layout().native && (!batch_rec_ || ExpertSplit::batch_on()) &&
++#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
++                   !sh9_want &&
++#endif
++#ifdef STRATA_WITH_LOOP
++                   !loop_on &&
++#endif
++                   expert_split_->takes(l, n);
++        if (xs_early) {
++            try {
++                if (!q8_ffn) {   // (the read wrote it already with STRATA_QFUSE; the same bytes, only sooner)
++                    quantize_q8_1_rows(mixed_ + tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
++                    xs_quant = true;
++                }
++                expert_split_->send(l, nat_xq_ + (size_t) tb * (N / 32) * 36, n, cs);
++            } catch (const std::exception& e) { err = "verify experts: " + std::string(e.what()); return false; }
++        }
++#endif
++        const bool sh_fork_routed = sh_fork && !sh_fork_late && xs_early && xs_early_mode == 2;
++        if (sh_fork && !sh_fork_late && !sh_fork_routed) {
+             note_prio_fork(cs);
+             cudaEventRecord(ev_fork_, cs);
+             cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+@@ -4943,7 +4974,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
+                               strata::core::tail_skip_rank(), cs);
+         }
+-        if (layer_ar_here) {
++        if (xs_early) {   // the split plans on every card; its own plan reports an expert out of VRAM as the one below does
++#if defined(STRATA_HAVE_EXPERT_SPLIT)
++            try {
++                expert_split_->start(l, ids_ + tb * K, n, cs, m_plan_err_);
++            } catch (const std::exception& e) { err = "verify experts: " + std::string(e.what()); return false; }
++            xs_early_l = l;
++#endif
++            if (sh_fork_routed) {
++                note_prio_fork(cs);
++                cudaEventRecord(ev_fork_, cs);
++                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
++            }
++        } else if (layer_ar_here) {
+ #ifdef STRATA_Q4_OPT
+             if (!plan_fused)
+ #endif
+@@ -5030,7 +5073,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             // native_quantize_q8_1 write the same bytes)
+             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
+ #endif
+-            if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
++            if (qdedup && !q8_ffn && !xs_quant) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+             // Wide-64 (T>=9) zero-copy Q8_1 reuse: when gr_read_group(1) already wrote nat_xq_ on cs before ev_fork_
+             // and this layer has no Hadamard rotation (f.had_gu == false), nat_xq_ is read-only for the entire layer
+             // on both sh_stream and cs (eliminates 40 redundant native_quantize_q8_1 launches per verify step!).
+@@ -5136,7 +5179,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #endif
+                 hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
+                 quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+-            } else if (!qdedup && !q8_ffn) {
++            } else if (!qdedup && !q8_ffn && !xs_quant) {
+                 quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+             }
+         } else
+@@ -5298,8 +5341,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #endif
+ #if defined(STRATA_HAVE_EXPERT_SPLIT)
+                 // STRATA_MOE_SPLIT: every card of the split computes the experts of its class; the rows land where the launch below
+-                // writes them (the plan above still ran: it is the one that reports an expert out of VRAM)
+-                if (!ac_ran && xs_ok && expert_split_->takes(l, n)) {
++                // writes them (the plan above still ran: it is the one that reports an expert out of VRAM; with STRATA_MOE_SPLIT_EARLY
++                // the split's own plan does, and the other cards have started already)
++                if (!ac_ran && xs_early_l == l) {
++                    try {
++                        expert_split_->finish(l, nat_xq_ + (size_t) tb * (N / 32) * 36, parts_out, n, cs);
++                    } catch (const std::exception& e) { err = "verify experts: " + std::string(e.what()); return false; }
++                    xs_early_l = -1;
++                } else if (!ac_ran && xs_ok && expert_split_->takes(l, n)) {
+                     try {
+                         expert_split_->record(l, ids_ + tb * K, nat_xq_ + (size_t) tb * (N / 32) * 36, parts_out, n, cs);
+                     } catch (const std::exception& e) { err = "verify experts: " + std::string(e.what()); return false; }
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index 89a1916d6..88dfe65a9 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -55451,6 +55451,36 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_MOE_SPLIT_EARLY",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/core/expert_split.cu",
++     "line": 212,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/MULTI_GPU.md:261"
++   ],
++   "status": "opt-in",
++   "owner": "core/expert_split",
++   "note": "1: with STRATA_MOE_SPLIT the other cards get a layer's input while the owner routes and start right after the routing, and the window's own plan is not launched for a divided layer; 2: the shared expert's branch also starts after the routing (default 0: off)",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_MOE_SPLIT_FIT",
+    "backends": [

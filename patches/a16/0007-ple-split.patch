@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: strata-a16-kit <kit@localhost>
+Date: Sun, 27 Dec 2026 16:06:27 +0700
+Subject: [PATCH] engine: the n-gram block's two projections on other cards
+ during layer 0 (STRATA_PLE_SPLIT), opt-in
+
+The PLE block at layer 1 multiplies the window's n-gram rows by a 32 MiB and an 8 MiB BF16 matrix. On an A16 chip that
+part of layer 1 took about 0.57 ms of a 30 ms window (a profile of 2026-12-24, one long request on 3 cards). The rows are
+known when the window starts, and the other cards of a layer split have little to do during layer 0.
+
+STRATA_PLE_SPLIT=1: each matrix is copied to one other card. At the start of a window those cards wait for the host's
+rows, project them and send the results back; layer 1 waits for them there. One request's windows of 2 to 8 tokens with
+every expert in VRAM. The start check compares both matrices for every window size bit by bit, and a stream that does not
+join the window's graph is an error rather than a hang.
+
+Checked without a GPU: the mock runtime of the previous commit (800 windows; every one held until the host's rows were
+there, none wrong). Speed: not measured.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/MULTI_GPU.md                        |   8 +
+ docs/SETTINGS.md                         |   1 +
+ engine/cmake/strata_gpu_engine.cmake     |   2 +-
+ engine/include/strata/core/ple_split.hpp |  62 ++++++
+ engine/include/strata/core/verify.hpp    |   2 +
+ engine/src/core/ple_split.cpp            | 232 +++++++++++++++++++++++
+ engine/src/core/verify.cpp               |  52 +++--
+ terminal/data/settings-register.json     |  30 +++
+ 8 files changed, 377 insertions(+), 12 deletions(-)
+ create mode 100644 engine/include/strata/core/ple_split.hpp
+ create mode 100644 engine/src/core/ple_split.cpp
+
+diff --git a/docs/MULTI_GPU.md b/docs/MULTI_GPU.md
+index 6057a1e4f..530d6b57b 100644
+--- a/docs/MULTI_GPU.md
++++ b/docs/MULTI_GPU.md
+@@ -270,6 +270,14 @@ ones: 103.2 and 108.0, inside the noise. With 5 spare results instead of 2, one
+ `nvidia-smi` then showed 13,809 of 15,356 MiB in use. Other cards were not measured: the start line gives the time of one layer both ways
+ on yours.
+ 
++## The n-gram projections on other cards (experimental)
++
++`STRATA_PLE_SPLIT=1` is off by default. Layer 1 of Qwen4-35B-A3B adds an n-gram embedding through two large matrices (32 and 8 MiB
++in BF16). They read only the window's words, so other cards of a layer split can compute them while the first card runs layer 0.
++Each matrix is copied to one other card, which must keep 512 MiB free. One request's windows of two and more words, with every
++expert of the first card's layers in VRAM. The results are the same, bit for bit: the start check compares every window size, and
++its log line says how long the first card needs for them. Not measured.
++
+ ## Commit on all cards at once (experimental)
+ 
+ `STRATA_COMMIT_OVERLAP=1` is off by default. After a window, each card of a layer split writes the kept tokens into its state. By
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index 9cebffc16..6c48884ec 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -579,6 +579,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_PLE_BONUS_EARLY` | number | NVIDIA and AMD | - |
+ | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
+ | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
++| `STRATA_PLE_SPLIT` | on / off | NVIDIA | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_POOL_CCD_LOCAL` | on / off | CPU | - |
+ | `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
+ | `STRATA_POOL_STATIC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index 043b12361..9b52c6840 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -356,7 +356,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
+   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+     src/core/remote_expert_opt.cu
+-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/head_split.cpp src/core/dense_split.cu src/core/expert_split.cu src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
++    src/core/expert_cache.cpp src/core/native_head.cpp src/core/head_split.cpp src/core/dense_split.cu src/core/expert_split.cu src/core/ple_split.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
+     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
+     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp
+     src/core/cpu_moe_pool.cpp)
+diff --git a/engine/include/strata/core/ple_split.hpp b/engine/include/strata/core/ple_split.hpp
+new file mode 100644
+index 000000000..99fea2c90
+--- /dev/null
++++ b/engine/include/strata/core/ple_split.hpp
+@@ -0,0 +1,62 @@
++// include/strata/core/ple_split.hpp - STRATA_PLE_SPLIT=1 (opt-in, CUDA, a layer split): the n-gram embedding's two big projections
++// (the key and the value matrix of the PLE block, BF16) run on other cards of the split while the first card computes layer 0.
++//
++// The PLE block sits at layer 1, but these projections read only the window's n-gram rows, which the host has right after the
++// window starts. The other cards of a layer split have little to do then. Each matrix goes to one card whole, so a finished block
++// comes back in one copy, and the rest of the PLE block runs where it ran.
++//
++// One request's windows of 2 and more tokens, with every expert in VRAM. At the start both matrices are compared bit by bit with
++// the first card's for every window size; any difference, or no memory for the copies, leaves the feature off.
++#pragma once
++
++#include "strata/core/head_split.hpp"
++
++#if defined(STRATA_HAVE_HEAD_SPLIT)
++#define STRATA_HAVE_PLE_SPLIT 1
++
++namespace strata::core {
++
++class PleSplit {
++public:
++    static bool asked();
++
++    /// `key` [n_key][n_in] and `value` [n_value][n_in] in BF16 on the current device; both must outlive this object. Null with one
++    /// log line when something is in the way. Users that name the same matrices share the copies and the check's verdict.
++    static std::unique_ptr<PleSplit> make(const uint16_t* key, const uint16_t* value, int n_in, int n_key, int n_value, int max_t);
++    ~PleSplit();
++    PleSplit(const PleSplit&) = delete;
++    PleSplit& operator=(const PleSplit&) = delete;
++
++    bool takes(int T) const { return T >= 2 && T <= max_t_; }
++    /// Records the other cards' part from this point of `cs` on: wait for *flag >= 1 (mapped; null: no wait), read the T rows of
++    /// `rows` (mapped or on this card), project them, bring the results back.
++    void start(const float* rows, const uint32_t* flag, int T, cudaStream_t cs);
++    /// `cs` gets past this point once key() [T][n_key] and value() [T][n_value] are complete.
++    void wait(cudaStream_t cs);
++    float* key() const { return land_[0]; }
++    float* value() const { return land_[1]; }
++
++private:
++    struct Shared;
++    struct Part {               // one matrix on one other card
++        int dev = -1, n_out = 0;
++        const uint16_t* w = nullptr;
++        float* x = nullptr;     // the window's rows
++        float* y = nullptr;
++        cudaStream_t stream = nullptr;
++        cudaEvent_t done = nullptr;
++    };
++    PleSplit() = default;
++    bool open(const std::vector<int>& others, std::string& why);
++    bool check(std::string& why);
++
++    const uint16_t* src_[2] = {nullptr, nullptr};
++    int n_in_ = 0, n_out_[2] = {0, 0}, max_t_ = 0, home_ = -1;
++    cudaEvent_t in_ = nullptr;
++    float* land_[2] = {nullptr, nullptr};
++    Part part_[2];
++    std::shared_ptr<Shared> shared_;
++};
++
++}  // namespace strata::core
++#endif
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index 47b18f20f..245eefe91 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -29,6 +29,7 @@
+ #include "strata/core/dense_split.hpp"
+ #include "strata/core/device_hits_plan.hpp"
+ #include "strata/core/expert_split.hpp"
++#include "strata/core/ple_split.hpp"
+ #include "strata/core/head_split.hpp"
+ #include "strata/core/expert_source.hpp"
+ #include "strata/core/flag_order.hpp"
+@@ -940,6 +941,7 @@ private:
+     std::unique_ptr<DenseSplit> dense_split_; ///< STRATA_DENSE_SPLIT: they compute a share of the layers' large matrices (null: whole)
+ #endif
+ #if defined(STRATA_HAVE_EXPERT_SPLIT)
++    std::unique_ptr<PleSplit> ple_split_;     ///< STRATA_PLE_SPLIT: they compute the n-gram block's projections during layer 0 (null: in line)
+     std::unique_ptr<ExpertSplit> expert_split_;   ///< STRATA_MOE_SPLIT: they compute a share of the layers' routed experts (null: whole)
+ #endif
+     mutable bool split_logits_materialized_ = false;
+diff --git a/engine/src/core/ple_split.cpp b/engine/src/core/ple_split.cpp
+new file mode 100644
+index 000000000..47ade9a98
+--- /dev/null
++++ b/engine/src/core/ple_split.cpp
+@@ -0,0 +1,232 @@
++#include "strata/core/ple_split.hpp"
++
++#if defined(STRATA_HAVE_PLE_SPLIT)
++#include "strata/kernels/bf16_gemv.hpp"
++#include "strata/kernels/elementwise.hpp"
++#include "strata/kernels/verify_kernels.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <stdexcept>
++
++namespace strata::core {
++namespace {
++
++constexpr size_t kRoom = (size_t) 512 << 20;   // what a card keeps free after its copy
++
++struct OnDev {
++    int prev = -1;
++    explicit OnDev(int dev) { if (cudaGetDevice(&prev) != cudaSuccess) prev = -1; (void) cudaSetDevice(dev); }
++    ~OnDev() { if (prev >= 0) (void) cudaSetDevice(prev); }
++};
++
++void ck(cudaError_t e, const char* what) {
++    if (e != cudaSuccess) throw std::runtime_error(std::string("ple split: ") + what + ": " + cudaGetErrorString(e));
++}
++
++bool peer_access(int from, int to) {
++    int can = 0;
++    if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || can == 0) { (void) cudaGetLastError(); return false; }
++    const OnDev on(from);
++    const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
++    if (e == cudaSuccess) return true;
++    (void) cudaGetLastError();
++    return e == cudaErrorPeerAccessAlreadyEnabled;
++}
++
++std::mutex& registry_mutex() { static std::mutex m; return m; }
++
++}  // namespace
++
++/// The two copies, shared by every user of the same matrices.
++struct PleSplit::Shared {
++    int dev[2] = {-1, -1};
++    uint16_t* w[2] = {nullptr, nullptr};
++    int checked_t = 0;   // the widest window the check has covered
++    ~Shared() {
++        for (int m = 0; m < 2; ++m) if (w[m]) { const OnDev on(dev[m]); cudaFree(w[m]); }
++        (void) cudaGetLastError();
++    }
++};
++
++bool PleSplit::asked() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_PLE_SPLIT"); return v != nullptr && std::atoi(v) != 0; }();
++    return on;
++}
++
++PleSplit::~PleSplit() {
++    for (Part& p : part_) {
++        if (p.dev < 0) continue;
++        const OnDev on(p.dev);
++        if (p.stream) { (void) cudaStreamSynchronize(p.stream); (void) cudaStreamDestroy(p.stream); }
++        if (p.done) (void) cudaEventDestroy(p.done);
++        if (p.x) cudaFree(p.x);
++        if (p.y) cudaFree(p.y);
++    }
++    if (home_ >= 0) {
++        const OnDev on(home_);
++        for (float* l : land_) if (l) cudaFree(l);
++        if (in_) (void) cudaEventDestroy(in_);
++    }
++    (void) cudaGetLastError();
++}
++
++std::unique_ptr<PleSplit> PleSplit::make(const uint16_t* key, const uint16_t* value, int n_in, int n_key, int n_value, int max_t) {
++    const std::vector<int>& devs = head_split_devices();
++    if (!asked() || devs.size() < 2) return nullptr;
++    std::unique_ptr<PleSplit> d(new PleSplit());
++    d->src_[0] = key; d->src_[1] = value;
++    d->n_in_ = n_in; d->n_out_[0] = n_key; d->n_out_[1] = n_value;
++    d->max_t_ = std::min(max_t, 8);   // (one launch of the multi-column kernel)
++    std::string why;
++    bool ok = false;
++    try {
++        if (cudaGetDevice(&d->home_) != cudaSuccess) throw std::runtime_error("no current card");
++        std::vector<int> others;
++        for (int x : devs) if (x != d->home_ && std::find(others.begin(), others.end(), x) == others.end()) others.push_back(x);
++        ok = d->open(others, why) && d->check(why);
++    } catch (const std::exception& e) {
++        why = e.what();
++    }
++    if (ok) return d;
++    (void) cudaGetLastError();
++    std::fprintf(stderr, "strata: STRATA_PLE_SPLIT: the n-gram projections stay on one card: %s\n", why.c_str());
++    return nullptr;
++}
++
++bool PleSplit::open(const std::vector<int>& others, std::string& why) {
++    if (others.empty()) { why = "the layer split has no other card"; return false; }
++    if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) { why = "STRATA_PEER_NO_P2P is set"; return false; }
++    if (src_[0] == nullptr || src_[1] == nullptr || n_in_ < 1 || n_out_[0] < 1 || n_out_[1] < 1 || max_t_ < 2) { why = "an unknown shape"; return false; }
++    const int dev[2] = {others.back(), others.front()};   // the key matrix (the big one) and the value matrix
++    for (int d : dev)
++        if (!peer_access(home_, d) || !peer_access(d, home_)) {
++            why = "cards " + std::to_string(home_) + " and " + std::to_string(d) + " cannot copy to each other directly";
++            return false;
++        }
++    {
++        static std::map<const void*, std::weak_ptr<Shared>> registry;
++        const std::lock_guard<std::mutex> lock(registry_mutex());
++        shared_ = registry[src_[0]].lock();
++        if (shared_ == nullptr) {
++            auto s = std::make_shared<Shared>();
++            for (int m = 0; m < 2; ++m) {
++                const size_t bytes = (size_t) n_out_[m] * (size_t) n_in_ * sizeof(uint16_t);
++                const OnDev on(dev[m]);
++                size_t free_b = 0, total_b = 0;
++                ck(cudaMemGetInfo(&free_b, &total_b), "memory");
++                s->dev[m] = dev[m];
++                if (free_b < bytes + kRoom || cudaMalloc((void**) &s->w[m], bytes) != cudaSuccess) {
++                    why = "not enough memory on card " + std::to_string(dev[m]) + " (" + std::to_string(free_b >> 20) + " MiB free, " +
++                          std::to_string(bytes >> 20) + " MiB and " + std::to_string(kRoom >> 20) + " MiB of room needed)";
++                    return false;
++                }
++                ck(cudaMemcpyPeer(s->w[m], dev[m], src_[m], home_, bytes), "copying a matrix");
++            }
++            registry[src_[0]] = s;
++            shared_ = s;
++        }
++    }
++    ck(cudaEventCreateWithFlags(&in_, cudaEventDisableTiming), "event");
++    for (int m = 0; m < 2; ++m) {
++        ck(cudaMalloc((void**) &land_[m], (size_t) max_t_ * (size_t) n_out_[m] * sizeof(float)), "buffers");
++        Part& p = part_[m];
++        p.dev = shared_->dev[m]; p.w = shared_->w[m]; p.n_out = n_out_[m];
++        const OnDev on(p.dev);
++        ck(cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking), "stream");
++        ck(cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming), "event");
++        ck(cudaMalloc((void**) &p.x, (size_t) max_t_ * (size_t) n_in_ * sizeof(float)), "buffers");
++        ck(cudaMalloc((void**) &p.y, (size_t) max_t_ * (size_t) p.n_out * sizeof(float)), "buffers");
++    }
++    return true;
++}
++
++void PleSplit::start(const float* rows, const uint32_t* flag, int T, cudaStream_t cs) {
++    cudaStreamCaptureStatus home = cudaStreamCaptureStatusNone, there = cudaStreamCaptureStatusNone;
++    ck(cudaStreamIsCapturing(cs, &home), "start");
++    ck(cudaEventRecord(in_, cs), "start");
++    for (int m = 0; m < 2; ++m) {
++        Part& p = part_[m];
++        const OnDev on(p.dev);
++        ck(cudaStreamWaitEvent(p.stream, in_, 0), "start");
++        // the wait puts this stream into the window's graph; outside it the flag's spin below would run now, before any launch
++        ck(cudaStreamIsCapturing(p.stream, &there), "start");
++        if (there != home) throw std::runtime_error("ple split: another card's stream did not join the window's graph");
++        if (flag != nullptr) strata::kernels::wait_flag_ge(flag, 1, p.stream);
++        strata::kernels::copy_from_mapped(p.x, rows, (int64_t) T * n_in_, p.stream);
++        strata::kernels::bf16_gemv_fp32_mmvf_multi(p.x, n_in_, p.w, p.y, p.n_out, n_in_, p.n_out, T, p.stream);
++        ck(cudaMemcpyAsync(land_[m], p.y, (size_t) T * (size_t) p.n_out * sizeof(float), cudaMemcpyDeviceToDevice, p.stream), "returning the rows");
++        ck(cudaEventRecord(p.done, p.stream), "end");
++    }
++}
++
++void PleSplit::wait(cudaStream_t cs) {
++    for (Part& p : part_) ck(cudaStreamWaitEvent(cs, p.done, 0), "end");
++}
++
++// Both matrices for every window size against the first card's own launch, bit by bit; then how long the first card needs for them.
++bool PleSplit::check(std::string& why) {
++    static std::mutex check_mutex;
++    const std::lock_guard<std::mutex> lock(check_mutex);
++    if (shared_->checked_t >= max_t_) return true;
++    struct Bufs {
++        std::vector<void*> p;
++        cudaStream_t cs = nullptr;
++        ~Bufs() {
++            if (cs) (void) cudaStreamSynchronize(cs);
++            for (void* q : p) cudaFree(q);
++            if (cs) (void) cudaStreamDestroy(cs);
++        }
++        float* get(size_t n) { void* q = nullptr; ck(cudaMalloc(&q, n * sizeof(float)), "check buffers"); p.push_back(q); return (float*) q; }
++    } b;
++    ck(cudaStreamCreateWithFlags(&b.cs, cudaStreamNonBlocking), "check stream");
++    float* const x = b.get((size_t) max_t_ * (size_t) n_in_);
++    float* const y = b.get((size_t) max_t_ * (size_t) std::max(n_out_[0], n_out_[1]));
++    std::vector<float> hx((size_t) max_t_ * (size_t) n_in_), one, two;
++    uint32_t r = 2463534242u;   // xorshift: fixed inputs, the same at every start
++    for (float& v : hx) {
++        r ^= r << 13; r ^= r >> 17; r ^= r << 5;
++        v = (float) ((int32_t) r) / 2147483648.0f;
++    }
++    ck(cudaMemcpy(x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "check input");
++    double us = 1e9;
++    for (int T = 2; T <= max_t_; ++T) {
++        for (int m = 0; m < 2; ++m) ck(cudaMemsetAsync(land_[m], 0xff, (size_t) T * (size_t) n_out_[m] * sizeof(float), b.cs), "check");
++        start(x, nullptr, T, b.cs);
++        wait(b.cs);
++        ck(cudaStreamSynchronize(b.cs), "check run");
++        for (int m = 0; m < 2; ++m) {
++            const size_t n = (size_t) T * (size_t) n_out_[m];
++            one.resize(n); two.resize(n);
++            strata::kernels::bf16_gemv_fp32_mmvf_multi(x, n_in_, src_[m], y, n_out_[m], n_in_, n_out_[m], T, b.cs);
++            ck(cudaStreamSynchronize(b.cs), "check run");
++            ck(cudaMemcpy(one.data(), y, n * sizeof(float), cudaMemcpyDeviceToHost), "check output");
++            ck(cudaMemcpy(two.data(), land_[m], n * sizeof(float), cudaMemcpyDeviceToHost), "check output");
++            if (std::memcmp(one.data(), two.data(), n * sizeof(float)) != 0) {
++                why = std::string(m == 0 ? "the key" : "the value") + " rows differ from the first card's (" + std::to_string(T) + " tokens)";
++                return false;
++            }
++        }
++    }
++    const int T = std::min(3, max_t_);
++    for (int i = 0; i < 6; ++i) {
++        const auto t0 = std::chrono::steady_clock::now();
++        for (int m = 0; m < 2; ++m)
++            strata::kernels::bf16_gemv_fp32_mmvf_multi(x, n_in_, src_[m], y, n_out_[m], n_in_, n_out_[m], T, b.cs);
++        ck(cudaStreamSynchronize(b.cs), "check run");
++        us = std::min(us, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
++    }
++    shared_->checked_t = max_t_;
++    std::fprintf(stderr, "strata: STRATA_PLE_SPLIT: the n-gram key on card %d and value on card %d, rows identical; the first card needed %.0f us "
++                         "for %d tokens\n", part_[0].dev, part_[1].dev, us, T);
++    return true;
++}
++
++}  // namespace strata::core
++#endif
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index ecd0de6f1..43f0fdb5e 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -2113,6 +2113,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+     }
+     if (layer_ar_env_on_) refresh_ar();
+ #endif
++#if defined(STRATA_HAVE_PLE_SPLIT)
++    if (ple_split_ == nullptr && PleSplit::asked() && ple_stage() && all_resident_ && ss.ple.ready() && ss.ple.w.key_bf16 != nullptr &&
++        ss.ple.w.value_bf16 != nullptr)
++        ple_split_ = PleSplit::make(ss.ple.w.key_bf16, ss.ple.w.value_bf16, (int) g.n_embd, (int) (g.hc * g.n_embd), (int) g.n_embd, max_t);
++#endif
+ #if defined(STRATA_HAVE_EXPERT_SPLIT)
+     // STRATA_MOE_SPLIT: with every expert of these layers in VRAM, the split's other cards hold a copy of a share of them
+     if (expert_split_ == nullptr && ExpertSplit::asked() && all_resident_ && strata::kernels::cpu::expert_layout().native &&
+@@ -2760,6 +2765,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+     }
+ #endif
+ 
++    // the PLE block's key and value projections in the window's multi-row launches
++    auto ple_batches_kv = [&](int n) {
++        static const bool env = [] {
++            const char* e = std::getenv("STRATA_PLE_BATCH");
++            return !e || e[0] != '0';
++        }();
++        return env && dec_batch && n > 1 && ss.ple.w.key_bf16 != nullptr && ss.ple.w.value_bf16 != nullptr &&
++               ple_native_bf16_enabled() && ple_native_postops_enabled();
++    };
++    bool ple_ahead = false;   // STRATA_PLE_SPLIT: this window's projections run on other cards, started before layer 0
+     // STRATA_MOE_SPLIT_EARLY: the layer whose divided experts pre() has started and post() finishes (-1: none)
+     int64_t xs_early_l = -1;
+ #if defined(STRATA_HAVE_EXPERT_SPLIT)
+@@ -2817,18 +2832,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         bool pending = l > 0 && !cvec().covers(l - 1);
+         if (l == 1 && ple_on) {
+ #endif
+-            if (grp == 0) {
++            if (grp == 0 && !ple_ahead) {
+                 if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
+                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+             }
+             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
+-            static const bool ple_batch_env = [] {
+-                const char* e = std::getenv("STRATA_PLE_BATCH");
+-                return !e || e[0] != '0';
+-            }();
+-            const bool ple_batch_kv = ple_batch_env && dec_batch && n > 1 && ss.ple.w.key_bf16 != nullptr &&
+-                                      ss.ple.w.value_bf16 != nullptr && ple_native_bf16_enabled() &&
+-                                      ple_native_postops_enabled();
++            const bool ple_batch_kv = ple_batches_kv(n);
+             // S25 (STRATA_PLE_BATCH=1): the key and value projections depend only on each row's n-gram embedding, so
+             // the group's rows run through the multi-row forms of the same kernels (the weights read once); every
+             // row's arithmetic is the single-row call's. The history-dependent rest stays row by row.
+@@ -2839,6 +2848,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                        (pw.key_bf16 != nullptr || nkey) && pw.value_bf16 != nullptr;
+             const bool batched = !ple_batch_kv && (ple_batch || ple_tree_proj) && n > 1 &&
+                                  (pw.key_bf16 != nullptr || nkey) && (ple_native_bf16_enabled() || ple_tree_proj);
++            float *ple_kv_key = xn_, *ple_kv_val = z_;   // where the window's projected rows are (ple_batch_kv)
++#if defined(STRATA_HAVE_PLE_SPLIT)
++            if (ple_ahead) {   // STRATA_PLE_SPLIT: other cards computed them beside layer 0
++                try { ple_split_->wait(cs); }
++                catch (const std::exception& e) { err = "verify PLE: " + std::string(e.what()); return false; }
++                ple_kv_key = ple_split_->key();
++                ple_kv_val = ple_split_->value();
++            } else
++#endif
+             if (ple_batch_kv) {
+                 try {
+                     bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
+@@ -2916,8 +2934,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                         else
+                             for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                     }
+-                    float* pk_buf = ple_batch_kv ? xn_ : ple_key_;
+-                    float* pv_buf = ple_batch_kv ? z_ : ple_val_;
++                    float* pk_buf = ple_batch_kv ? ple_kv_key : ple_key_;
++                    float* pv_buf = ple_batch_kv ? ple_kv_val : ple_val_;
+ #if !defined(STRATA_GPU_METAL)
+                     if (tree_rec_) {
+                         native_ple_postops_tree_snap(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N,
+@@ -2960,7 +2978,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 float* hist = batch_rec_ ? slot_ss(t).ple_hist : ss.ple.hist;   // the row's own history
+                 try {
+                     if (ple_batch_kv) {
+-                        ple_block_projected(xn_ + (size_t) t * HC * N, z_ + (size_t) t * N, Rt(t), hist,
++                        ple_block_projected(ple_kv_key + (size_t) t * HC * N, ple_kv_val + (size_t) t * N, Rt(t), hist,
+                                             ss.ple.w, po, ss.ple.scratch, cs);
+                     } else {
+                         ple_block(ple_ + t * N, Rt(t), hist, pw, po, ss.ple.scratch, cs);
+@@ -5694,6 +5712,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         return true;
+     };
+ 
++#if defined(STRATA_HAVE_PLE_SPLIT)
++    // STRATA_PLE_SPLIT: layer 1's n-gram projections start now, on cards that have little to do during layer 0
++    if (ple_split_ != nullptr && ple_on && lb_ == 0 && le_ > 1 && G == 1 && ar_on() && !batch_rec_ && !tree_rec_ && ple_batches_kv(T) &&
++#ifdef STRATA_WITH_LOOP
++        !loop_on &&
++#endif
++        ple_split_->takes(T)) {
++        try { ple_split_->start(m_ple_, m_flag_, T, cs); }
++        catch (const std::exception& e) { err = "verify PLE: " + std::string(e.what()); return false; }
++        ple_ahead = true;
++    }
++#endif
+     for (int grp = 0; grp < G; ++grp)
+ #ifdef STRATA_WITH_LOOP
+         if (!pre(0, grp)) return false;
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index 88dfe65a9..cd0d79f43 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -67463,6 +67463,36 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_PLE_SPLIT",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/core/ple_split.cpp",
++     "line": 59,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/MULTI_GPU.md:275"
++   ],
++   "status": "opt-in",
++   "owner": "core/ple_split",
++   "note": "1: with a layer split, the n-gram (PLE) key and value projections of one request's windows run on other cards while the first card runs layer 0; compared bit by bit at the start (default off)",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_PLE_TRACE",
+    "backends": [
