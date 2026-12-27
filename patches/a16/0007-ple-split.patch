@@ -13,6 +13,9 @@ rows, project them and send the results back; layer 1 waits for them there. One 
 every expert in VRAM. The start check compares both matrices for every window size bit by bit, and a stream that does not
 join the window's graph is an error rather than a hang.
 
+The copies are made after the ones of STRATA_MOE_SPLIT. The first version made them before: on 3x A16 at 256K the third
+card then lacked 27 MiB for its share of the first card's experts, and those layers were not divided.
+
 Checked without a GPU: the mock runtime of the previous commit (800 windows; every one held until the host's rows were
 there, none wrong). Speed: not measured.
 
@@ -24,14 +27,14 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  engine/include/strata/core/ple_split.hpp |  62 ++++++
  engine/include/strata/core/verify.hpp    |   2 +
  engine/src/core/ple_split.cpp            | 232 +++++++++++++++++++++++
- engine/src/core/verify.cpp               |  52 +++--
+ engine/src/core/verify.cpp               |  53 ++++--
  terminal/data/settings-register.json     |  30 +++
- 8 files changed, 377 insertions(+), 12 deletions(-)
+ 8 files changed, 378 insertions(+), 12 deletions(-)
  create mode 100644 engine/include/strata/core/ple_split.hpp
  create mode 100644 engine/src/core/ple_split.cpp
 
 diff --git a/docs/MULTI_GPU.md b/docs/MULTI_GPU.md
-index 6057a1e4f..530d6b57b 100644
+index 6057a1e4f..63c10da3d 100644
 --- a/docs/MULTI_GPU.md
 +++ b/docs/MULTI_GPU.md
 @@ -270,6 +270,14 @@ ones: 103.2 and 108.0, inside the noise. With 5 spare results instead of 2, one
@@ -42,7 +45,7 @@ index 6057a1e4f..530d6b57b 100644
 +
 +`STRATA_PLE_SPLIT=1` is off by default. Layer 1 of Qwen4-35B-A3B adds an n-gram embedding through two large matrices (32 and 8 MiB
 +in BF16). They read only the window's words, so other cards of a layer split can compute them while the first card runs layer 0.
-+Each matrix is copied to one other card, which must keep 512 MiB free. One request's windows of two and more words, with every
++Each matrix is copied to one other card, which must keep 512 MiB free; the copies of `STRATA_MOE_SPLIT` get their room first. One request's windows of two and more words, with every
 +expert of the first card's layers in VRAM. The results are the same, bit for bit: the start check compares every window size, and
 +its log line says how long the first card needs for them. Not measured.
 +
@@ -401,22 +404,23 @@ index 000000000..47ade9a98
 +}  // namespace strata::core
 +#endif
 diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
-index ecd0de6f1..43f0fdb5e 100644
+index ecd0de6f1..bfd0e18b6 100644
 --- a/engine/src/core/verify.cpp
 +++ b/engine/src/core/verify.cpp
-@@ -2113,6 +2113,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+@@ -2149,6 +2149,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         std::fprintf(stderr, "strata: STRATA_MOE_SPLIT: layers %lld-%lld keep their experts on one card: it needs every expert of them in VRAM "
+                              "and a native pack\n", (long long) lb_, (long long) (le_ - 1));
      }
-     if (layer_ar_env_on_) refresh_ar();
- #endif
++#endif
 +#if defined(STRATA_HAVE_PLE_SPLIT)
++    // after the experts: their copies bring more, and a few MiB decide whether a card has room for them
 +    if (ple_split_ == nullptr && PleSplit::asked() && ple_stage() && all_resident_ && ss.ple.ready() && ss.ple.w.key_bf16 != nullptr &&
 +        ss.ple.w.value_bf16 != nullptr)
 +        ple_split_ = PleSplit::make(ss.ple.w.key_bf16, ss.ple.w.value_bf16, (int) g.n_embd, (int) (g.hc * g.n_embd), (int) g.n_embd, max_t);
-+#endif
- #if defined(STRATA_HAVE_EXPERT_SPLIT)
-     // STRATA_MOE_SPLIT: with every expert of these layers in VRAM, the split's other cards hold a copy of a share of them
-     if (expert_split_ == nullptr && ExpertSplit::asked() && all_resident_ && strata::kernels::cpu::expert_layout().native &&
-@@ -2760,6 +2765,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #endif
+     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
+                  (double) count.used / 1048576.0,
+@@ -2760,6 +2766,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
      }
  #endif
  
@@ -433,7 +437,7 @@ index ecd0de6f1..43f0fdb5e 100644
      // STRATA_MOE_SPLIT_EARLY: the layer whose divided experts pre() has started and post() finishes (-1: none)
      int64_t xs_early_l = -1;
  #if defined(STRATA_HAVE_EXPERT_SPLIT)
-@@ -2817,18 +2832,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2817,18 +2833,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
          bool pending = l > 0 && !cvec().covers(l - 1);
          if (l == 1 && ple_on) {
  #endif
@@ -454,7 +458,7 @@ index ecd0de6f1..43f0fdb5e 100644
              // S25 (STRATA_PLE_BATCH=1): the key and value projections depend only on each row's n-gram embedding, so
              // the group's rows run through the multi-row forms of the same kernels (the weights read once); every
              // row's arithmetic is the single-row call's. The history-dependent rest stays row by row.
-@@ -2839,6 +2848,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2839,6 +2849,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                         (pw.key_bf16 != nullptr || nkey) && pw.value_bf16 != nullptr;
              const bool batched = !ple_batch_kv && (ple_batch || ple_tree_proj) && n > 1 &&
                                   (pw.key_bf16 != nullptr || nkey) && (ple_native_bf16_enabled() || ple_tree_proj);
@@ -470,7 +474,7 @@ index ecd0de6f1..43f0fdb5e 100644
              if (ple_batch_kv) {
                  try {
                      bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
-@@ -2916,8 +2934,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2916,8 +2935,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                          else
                              for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                      }
@@ -481,7 +485,7 @@ index ecd0de6f1..43f0fdb5e 100644
  #if !defined(STRATA_GPU_METAL)
                      if (tree_rec_) {
                          native_ple_postops_tree_snap(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N,
-@@ -2960,7 +2978,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2960,7 +2979,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                  float* hist = batch_rec_ ? slot_ss(t).ple_hist : ss.ple.hist;   // the row's own history
                  try {
                      if (ple_batch_kv) {
@@ -490,7 +494,7 @@ index ecd0de6f1..43f0fdb5e 100644
                                              ss.ple.w, po, ss.ple.scratch, cs);
                      } else {
                          ple_block(ple_ + t * N, Rt(t), hist, pw, po, ss.ple.scratch, cs);
-@@ -5694,6 +5712,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -5694,6 +5713,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
          return true;
      };
  

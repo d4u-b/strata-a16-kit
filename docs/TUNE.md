@@ -98,18 +98,21 @@ Before you divide the layers by hand, count the **conversation layers**: only ev
 the conversations, about 0.3 GiB for each 256K conversation, and the engine reserves one conversation more than `parallel`.
 results/RESULTS.md has the whole table.
 
-### New in release 0.2.37-a16.2
+### New in release 0.2.37-a16.3
 
-Two changes for one request on two or more cards (patches 0006 and 0007), both off, neither measured. The text stays the
-same, bit for bit. Both only move work to a time when the cards wait, so expect a few percent at most:
+Two changes for one request on two or more cards (patches 0006 and 0007), both off. The text stays the same, bit for bit.
+Both only move work to a time when the cards wait, so expect a few percent at most:
 
-1. **Experts: the other cards start sooner** (Layers and cards): the two ways, 1 and 2.
-2. **N-gram matrices on other cards** (Layers and cards), on.
-3. With them, **Experts: spare results a card** at 0 and 1. It is not new, but fewer than 2 was never measured.
+1. **Experts: the other cards start sooner** (Layers and cards), the second way: +4% with one request and +2% in a long
+   conversation on `3gpu` in one run (results/RESULTS.md). A second test must confirm it.
+2. **N-gram matrices on other cards** (Layers and cards), on: no fair test yet. Do not use it with release 0.2.37-a16.2: there
+   it could take the memory that the experts split needs.
+
+A control that changes nothing (`STRATA_HC_WIDE=0`) shows how much a row moves by itself:
 
 ```sh
-./kit speed INSTANCE --rounds 2 --only one,long --try='moe_split_early=1' --try='moe_split_early=2' \
-  --try='moe_split_early=1 ple_split=on' --try='moe_split_early=1 ple_split=on moe_split_spare=0'
+./kit speed INSTANCE --rounds 6 --only one,long --try='moe_split_early=2' --try='STRATA_HC_WIDE=0' \
+  --try='moe_split_early=2 ple_split=on'
 ```
 
 ### New with Strata 0.2.37 (release 0.2.37-a16.1)

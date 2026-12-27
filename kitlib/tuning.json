@@ -216,7 +216,7 @@
    "what": "With the experts split on: the other cards get a layer's input while the first card still chooses the experts, and start right after that choice. A second plan that a divided layer does not read is left out. The second way also starts the shared expert after the choice. Same text either way: the start check compares it bit by bit. One request at a time. Needs release 0.2.37-a16.2 or later; older engines ignore it.",
    "default": "off",
    "verdict": "not measured",
-   "a16": "Not measured. From the profile of 2026-12-24 it can save at most about 1 ms of a 30 ms step on 3 cards.",
+   "a16": "3 cards, 0.2.37, 2026-12-27, one run: the second way +4% with one request and +2% in a long conversation, the first way +1% and 0%; a control that does nothing 0% and -2%. Same text. Needs a second test.",
    "values": [
     [
      "1",
@@ -243,10 +243,10 @@
     "env": "STRATA_PLE_SPLIT"
    },
    "type": "switch",
-   "what": "Layer 1 multiplies the step's n-gram rows by two large matrices (40 MiB). On: two other cards do that while the first card runs layer 0. Same text: the start check compares it bit by bit, and its line in the log says how long the first card needs for it. One request at a time. Needs release 0.2.37-a16.2 or later; older engines ignore it.",
+   "what": "Layer 1 multiplies the step's n-gram rows by two large matrices (40 MiB). On: two other cards do that while the first card runs layer 0. Same text: the start check compares it bit by bit, and its line in the log says how long the first card needs for it. One request at a time. Needs release 0.2.37-a16.3 or later (in 0.2.37-a16.2 it could take the memory of the experts split).",
    "default": "off",
    "verdict": "not measured",
-   "a16": "Not measured. From the profile of 2026-12-24 it can save at most about 0.5 ms of a 30 ms step on 3 cards.",
+   "a16": "No fair test yet: in release 0.2.37-a16.2 it left the third card 27 MiB short, so layers 0-11 kept their experts on one card, and it was 2% slower. From the profile of 2026-12-24 it can save at most about 0.5 ms of a 30 ms step.",
    "needs": {
     "cards": 2
    }
@@ -1637,10 +1637,10 @@
   },
   {
    "set": {
-    "moe_split_early": "1",
+    "moe_split_early": "2",
     "ple_split": "on"
    },
-   "why": "Release 0.2.37-a16.2: the other cards start their part sooner. The text stays the same."
+   "why": "Release 0.2.37-a16.3: the other cards start their part sooner. The text stays the same."
   },
   {
    "set": {

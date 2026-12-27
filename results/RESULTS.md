@@ -570,3 +570,22 @@ A clean repeat on 2026-12-26, English draft words in the base, nobody else on th
 - **Sampled guesses give nothing**: every difference is as small as the control's.
 - **`STRATA_PF_GEMM_W8A8=0` reads new prompts 8% slower** and decodes as fast as the control. Strata turned that kernel off for
   this chip family after 0.2.37, because a recall test at 128K found 4 of 5 facts with it and 5 of 5 without. Not repeated here.
+
+## The other cards start sooner, 3 cards (`./kit speed`, 2026-12-27, 0.2.37-a16.2, 256K, one run)
+
+`STRATA_PF_GEMM_W8A8=0`, `STRATA_P2P_HANDOFF=1` and `STRATA_AUX_CPUS=auto` on in the base. The text was the same in every row.
+
+| change | one request, tok/s | long conversation, tok/s | new prompt, tok/s | guesses kept |
+|---|---|---|---|---|
+| base | 81.1 | 82.1 | 2,312 | 65% |
+| `STRATA_MOE_SPLIT_EARLY=1` | 81.6 (+1%) | 81.8 (0%) | 2,299 | 65% |
+| `STRATA_MOE_SPLIT_EARLY=2` | 84.1 (+4%) | 83.8 (+2%) | 2,297 | 65% |
+| `STRATA_MOE_SPLIT_EARLY=1 STRATA_PLE_SPLIT=1` | 79.8 (-2%) | 80.5 (-2%) | 2,298 | 66% |
+| both and `STRATA_MOE_SPLIT_SPARE=0` | 80.2 (-1%) | 80.1 (-2%) | 2,299 | 65% |
+| `STRATA_HC_WIDE=0`, a control that does nothing | 81.2 (0%) | 80.6 (-2%) | 2,301 | 64% |
+
+- **`STRATA_MOE_SPLIT_EARLY=2` looks like a gain, not proven yet**: the same settings move by about 3% from test to test.
+- **The two rows with `STRATA_PLE_SPLIT` are not a fair test.** In release 0.2.37-a16.2 its copy took its memory first. The third
+  card then had 1,998 MiB free for a share of layers 0-11 that needs 2,025, so those layers were not divided. Release 0.2.37-a16.3
+  gives the experts their room first. `STRATA_MOE_SPLIT_SPARE=0` was measured only in this state.
+- Layers 12-25 stay on one card in every row, as before at 256K.
